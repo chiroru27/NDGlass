@@ -1,0 +1,45 @@
+#pragma once
+
+#include "dimmer.h"
+
+#include <string>
+
+// 設定ファイル (INI) の永続化・レジストリ不使用のスタートアップ管理 (shell:startup)・テーマ読み取り
+
+namespace ndglass {
+
+struct AppConfig {
+    int gainPercent = kHardMaxGainPercent;
+    bool enabled = true;
+    int lastNonFullGainPercent = kDefaultToggleGainPercent;
+    int minGainPercent = kDefaultMinGainPercent;
+    int maxGainPercent = kDefaultMaxGainPercent;
+    int stepPercent = kDefaultStepPercent;
+    bool smoothTransition = true;
+};
+
+// 自身の実行ファイル (.exe) のフルパスを取得する
+std::wstring GetExecutablePath();
+
+// 設定ファイル (NDGlass.ini) の保存先パスを取得する
+std::wstring GetConfigFilePath();
+
+// INI から設定を読み込む（未作成や異常値は安全な範囲へ補正）
+AppConfig LoadConfig();
+
+// INI へ設定を保存する
+bool SaveConfig(const AppConfig& config);
+
+// Windows 起動時の自動起動 (shell:startup の NDGlass.lnk) の登録状態を取得する（レジストリ不使用）
+bool IsAutoStartEnabled();
+
+// Windows 起動時の自動起動 (shell:startup の NDGlass.lnk) を登録・解除する（レジストリ不使用）
+bool SetAutoStartEnabled(bool enable);
+
+// Windows のアプリテーマがダークモードかを読み取り専用で判定する (AppsUseLightTheme)
+bool IsSystemDarkMode();
+
+// Windows のタスクバー／システム UI がダークモードかを読み取り専用で判定する (SystemUsesLightTheme)
+bool IsSystemTaskbarDarkMode();
+
+} // namespace ndglass

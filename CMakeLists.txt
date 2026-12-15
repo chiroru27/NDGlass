@@ -1,0 +1,59 @@
+cmake_minimum_required(VERSION 3.20)
+project(NDGlass VERSION 1.0.0 LANGUAGES CXX)
+
+# C++17 を使用
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# MSVC のランタイムを静的リンク（単一 EXE として配布・実行しやすくするため）
+if(MSVC)
+    cmake_policy(SET CMP0091 NEW)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
+# UClock と同様に実行ファイルを build/bin/<Config> へまとめて出力
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+
+# NDGlass 本体（コンソールなし Win32 GUI 常駐アプリ）
+add_executable(NDGlass WIN32
+    src/main.cpp
+    src/dimmer.cpp
+    src/config.cpp
+    src/tray.cpp
+    src/fluent_menu.cpp
+    src/hook.cpp
+    src/touchpad_watcher.cpp
+    src/update_checker.cpp
+    src/settings_window.cpp
+    src/NDGlass.rc
+    src/NDGlass.manifest
+)
+target_compile_definitions(NDGlass PRIVATE
+    UNICODE
+    _UNICODE
+)
+target_link_libraries(NDGlass PRIVATE
+    Magnification
+    Shell32
+    User32
+    Gdi32
+    Gdiplus
+    Comctl32
+    Comdlg32
+    Dwmapi
+    UxTheme
+    Advapi32
+    Ole32
+    Uuid
+    Hid
+    Msimg32
+    Winhttp
+)
+
+# コンパイラオプション（UTF-8 ソース指定・高警告レベル）
+if(MSVC)
+    target_compile_options(NDGlass PRIVATE /utf-8 /W4)
+endif()
