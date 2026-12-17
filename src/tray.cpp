@@ -7,6 +7,7 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -16,13 +17,26 @@ TrayIcon::~TrayIcon() {
     Destroy();
 }
 
-bool TrayIcon::Create(HWND hwnd, int effectivePercent, bool enabled, int storedPercent) {
+bool TrayIcon::Create(
+    HWND hwnd,
+    int effectivePercent,
+    bool enabled,
+    int storedPercent,
+    bool autoNdActive,
+    bool fullscreenBypassed,
+    float displayPercentOverride
+) {
     hwnd_ = hwnd;
     lastEffectivePercent_ = effectivePercent;
     lastEnabled_ = enabled;
     lastStoredPercent_ = storedPercent;
+    lastAutoNdActive_ = autoNdActive;
+    lastFullscreenBypassed_ = fullscreenBypassed;
 
-    HICON newIcon = CreateGaugeIcon(effectivePercent, enabled);
+    const float initialIconPercent = (displayPercentOverride >= 0.0f)
+        ? displayPercentOverride
+        : static_cast<float>(effectivePercent);
+    HICON newIcon = CreateGaugeIcon(initialIconPercent, enabled);
     if (newIcon == nullptr) {
         newIcon = LoadIconW(nullptr, IDI_APPLICATION);
     }
@@ -34,7 +48,7 @@ bool TrayIcon::Create(HWND hwnd, int effectivePercent, bool enabled, int storedP
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_APP_TRAY_CALLBACK;
     nid.hIcon = newIcon;
-    BuildTooltipText(nid.szTip, ARRAYSIZE(nid.szTip), effectivePercent, enabled, storedPercent);
+    BuildTooltipText(nid.szTip, ARRAYSIZE(nid.szTip), effectivePercent, enabled, storedPercent, autoNdActive, fullscreenBypassed);
 
     if (!Shell_NotifyIconW(NIM_ADD, &nid)) {
         if (newIcon != nullptr) {
@@ -47,6 +61,9 @@ bool TrayIcon::Create(HWND hwnd, int effectivePercent, bool enabled, int storedP
         DestroyIcon(currentIcon_);
     }
     currentIcon_ = newIcon;
+    lastRenderedPercent_ = initialIconPercent;
+    lastRenderedEnabled_ = enabled;
+    lastAnimIconTick_ = 0;
     added_ = true;
     return true;
 }
@@ -72,27 +89,63 @@ bool TrayIcon::Recreate() {
         return false;
     }
     added_ = false;
-    return Create(hwnd_, lastEffectivePercent_, lastEnabled_, lastStoredPercent_);
+    return Create(
+        hwnd_,
+        lastEffectivePercent_,
+        lastEnabled_,
+        lastStoredPercent_,
+        lastAutoNdActive_,
+        lastFullscreenBypassed_
+    );
 }
 
-void TrayIcon::UpdateVisual(int effectivePercent, bool enabled, int storedPercent) {
+void TrayIcon::UpdateVisual(
+    int effectivePercent,
+    bool enabled,
+    int storedPercent,
+    bool autoNdActive,
+    bool fullscreenBypassed,
+    float displayPercentOverride
+) {
+    const float targetIconPercent = (displayPercentOverride >= 0.0f)
+        ? displayPercentOverride
+        : static_cast<float>(effectivePercent);
+
+    const bool tipChanged =
+        (effectivePercent != lastEffectivePercent_) ||
+        (enabled != lastEnabled_) ||
+        (storedPercent != lastStoredPercent_) ||
+        (autoNdActive != lastAutoNdActive_) ||
+        (fullscreenBypassed != lastFullscreenBypassed_);
+    const bool iconChanged =
+        (enabled != lastRenderedEnabled_) ||
+        (enabled && std::fabs(targetIconPercent - lastRenderedPercent_) >= 0.25f);
+
     lastEffectivePercent_ = effectivePercent;
     lastEnabled_ = enabled;
     lastStoredPercent_ = storedPercent;
+    lastAutoNdActive_ = autoNdActive;
+    lastFullscreenBypassed_ = fullscreenBypassed;
 
-    if (!added_ || hwnd_ == nullptr) {
+    if (!added_ || hwnd_ == nullptr || (!tipChanged && !iconChanged)) {
         return;
     }
 
-    HICON newIcon = CreateGaugeIcon(effectivePercent, enabled);
+    HICON newIcon = iconChanged ? CreateGaugeIcon(targetIconPercent, enabled) : nullptr;
 
     NOTIFYICONDATAW nid = {};
     nid.cbSize = sizeof(nid);
     nid.hWnd = hwnd_;
     nid.uID = kTrayIconId;
-    nid.uFlags = NIF_TIP | (newIcon != nullptr ? NIF_ICON : 0);
+    nid.uFlags = (tipChanged ? NIF_TIP : 0) | (newIcon != nullptr ? NIF_ICON : 0);
     nid.hIcon = newIcon;
-    BuildTooltipText(nid.szTip, ARRAYSIZE(nid.szTip), effectivePercent, enabled, storedPercent);
+    if (tipChanged) {
+        BuildTooltipText(nid.szTip, ARRAYSIZE(nid.szTip), effectivePercent, enabled, storedPercent, autoNdActive, fullscreenBypassed);
+    }
+
+    if (nid.uFlags == 0) {
+        return;
+    }
 
     if (Shell_NotifyIconW(NIM_MODIFY, &nid)) {
         if (newIcon != nullptr) {
@@ -100,8 +153,53 @@ void TrayIcon::UpdateVisual(int effectivePercent, bool enabled, int storedPercen
                 DestroyIcon(currentIcon_);
             }
             currentIcon_ = newIcon;
+            lastRenderedPercent_ = targetIconPercent;
+            lastRenderedEnabled_ = enabled;
+            lastAnimIconTick_ = GetTickCount64();
         }
     } else if (newIcon != nullptr) {
+        DestroyIcon(newIcon);
+    }
+}
+
+void TrayIcon::UpdateGaugeIconAnimated(float displayPercent, bool enabled) {
+    if (!added_ || hwnd_ == nullptr) {
+        return;
+    }
+    // 一時 OFF 状態は斜線固定のためアニメーション更新不要
+    if (!enabled && !lastRenderedEnabled_) {
+        return;
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    if (lastAnimIconTick_ != 0 && (now - lastAnimIconTick_) < 28) {
+        return;
+    }
+    if (enabled == lastRenderedEnabled_ && std::fabs(displayPercent - lastRenderedPercent_) < 0.5f) {
+        return;
+    }
+
+    HICON newIcon = CreateGaugeIcon(displayPercent, enabled);
+    if (newIcon == nullptr) {
+        return;
+    }
+
+    NOTIFYICONDATAW nid = {};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd_;
+    nid.uID = kTrayIconId;
+    nid.uFlags = NIF_ICON;
+    nid.hIcon = newIcon;
+
+    if (Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+        if (currentIcon_ != nullptr) {
+            DestroyIcon(currentIcon_);
+        }
+        currentIcon_ = newIcon;
+        lastRenderedPercent_ = displayPercent;
+        lastRenderedEnabled_ = enabled;
+        lastAnimIconTick_ = now;
+    } else {
         DestroyIcon(newIcon);
     }
 }
@@ -111,6 +209,9 @@ void TrayIcon::ShowContextMenu(
     int effectivePercent,
     bool enabled,
     int storedPercent,
+    bool fullscreenBypassed,
+    bool autoNdEnabled,
+    bool autoNdActive,
     bool autoStartEnabled,
     bool /*shiftHeld*/
 ) {
@@ -126,6 +227,8 @@ void TrayIcon::ShowContextMenu(
     wchar_t statusText[128] = {};
     if (!enabled) {
         std::swprintf(statusText, ARRAYSIZE(statusText), L"状態: 一時OFF（記憶: %d%%）", storedPercent);
+    } else if (fullscreenBypassed) {
+        std::swprintf(statusText, ARRAYSIZE(statusText), L"状態: 一時解除中（フルスクリーン）");
     } else if (effectivePercent >= 100) {
         std::swprintf(statusText, ARRAYSIZE(statusText), L"明るさ: 100%%（減光なし）");
     } else {
@@ -174,7 +277,16 @@ void TrayIcon::ShowContextMenu(
             resetItem.shortcutText = L"Ctrl+Alt+Shift+0";
             items.push_back(std::move(resetItem));
 
-            // 4. Windows 起動時に自動起動
+            // 4. オート ND
+            FluentMenuItem autoNdItem;
+            autoNdItem.commandId = kMenuCmdToggleAutoNd;
+            autoNdItem.checked = autoNdEnabled;
+            autoNdItem.label = (autoNdEnabled && !autoNdActive)
+                ? L"オート ND（待機中）"
+                : L"オート ND";
+            items.push_back(std::move(autoNdItem));
+
+            // 5. Windows 起動時に自動起動
             FluentMenuItem startupItem;
             startupItem.commandId = kMenuCmdToggleAutoStart;
             startupItem.checked = autoStartEnabled;
@@ -218,7 +330,7 @@ void TrayIcon::ShowContextMenu(
     }
 }
 
-HICON TrayIcon::CreateGaugeIcon(int effectivePercent, bool enabled) const {
+HICON TrayIcon::CreateGaugeIcon(float displayPercent, bool enabled) const {
     // システムの DPI に合わせた最適なトレイアイコンサイズを取得
     UINT dpi = GetDpiForSystem();
     if (dpi == 0) {
@@ -266,7 +378,8 @@ HICON TrayIcon::CreateGaugeIcon(int effectivePercent, bool enabled) const {
         slashPen.SetEndCap(Gdiplus::LineCapRound);
         graphics.DrawLine(&slashPen, inset, sizeF - inset, sizeF - inset, inset);
     } else {
-        const int clamped = (std::max)(0, (std::min)(effectivePercent, 100));
+        const float clamped = (std::max)(0.0f, (std::min)(displayPercent, 100.0f));
+        const bool isFull = (clamped >= 99.8f);
 
         // 3. 中央のデフォルメ光学ガラス（漆黒ベース＋右上のパープル青系 1 点反射）
         const float glassR = (std::max)(2.0f, (ringDiameter - strokeWidth) * 0.48f);
@@ -286,7 +399,7 @@ HICON TrayIcon::CreateGaugeIcon(int effectivePercent, bool enabled) const {
                 Gdiplus::Color(255, 0, 0, 0),
                 Gdiplus::Color(0, 0, 0, 0)
             );
-            const int boost = (clamped >= 100) ? 35 : 0;
+            const int boost = isFull ? 35 : 0;
             const BYTE r0 = static_cast<BYTE>((std::min)(255, 175 + boost));
             const BYTE g0 = static_cast<BYTE>((std::min)(255, 128 + boost));
             const Gdiplus::Color colors[4] = {
@@ -302,9 +415,9 @@ HICON TrayIcon::CreateGaugeIcon(int effectivePercent, bool enabled) const {
             graphics.Restore(state);
         }
 
-        // 4. 外周の明るさ割合ゲージアーク（12 時方向から時計回り）
-        const float sweepAngle = 360.0f * (static_cast<float>(clamped) / 100.0f);
-        const Gdiplus::Color gaugeColor = (clamped >= 100)
+        // 4. 外周の明るさ割合ゲージアーク（12 時方向から時計回り・小数精度で滑らかに伸縮）
+        const float sweepAngle = 360.0f * (clamped / 100.0f);
+        const Gdiplus::Color gaugeColor = isFull
             ? Gdiplus::Color(245, 74, 202, 244)    // 100%: 落ち着きのある爽やかなシアン (#4ACAF4)
             : Gdiplus::Color(255, 76, 212, 255);   // 減光中: 鮮やかなシアン (#4CD4FF)
 
@@ -312,9 +425,9 @@ HICON TrayIcon::CreateGaugeIcon(int effectivePercent, bool enabled) const {
         gaugePen.SetStartCap(Gdiplus::LineCapRound);
         gaugePen.SetEndCap(Gdiplus::LineCapRound);
 
-        if (clamped >= 100) {
+        if (isFull) {
             graphics.DrawEllipse(&gaugePen, ringMargin, ringMargin, ringDiameter, ringDiameter);
-        } else if (sweepAngle > 0.0f) {
+        } else if (sweepAngle > 0.2f) {
             graphics.DrawArc(&gaugePen, ringMargin, ringMargin, ringDiameter, ringDiameter, -90.0f, sweepAngle);
         }
     }
@@ -331,19 +444,25 @@ void TrayIcon::BuildTooltipText(
     size_t bufferCount,
     int effectivePercent,
     bool enabled,
-    int storedPercent
+    int storedPercent,
+    bool autoNdActive,
+    bool fullscreenBypassed
 ) const {
+    const wchar_t* autoSuffix = autoNdActive ? L" [オートND]" : L"";
     if (!enabled) {
         std::swprintf(buffer, bufferCount, L"NDGlass: 一時OFF（記憶: %d%%）", storedPercent);
+    } else if (fullscreenBypassed) {
+        std::swprintf(buffer, bufferCount, L"NDGlass: 100%%（フルスクリーン一時解除中）");
     } else if (effectivePercent >= 100) {
-        std::swprintf(buffer, bufferCount, L"NDGlass: 100%%（減光なし）");
+        std::swprintf(buffer, bufferCount, L"NDGlass: 100%%（減光なし）%s", autoSuffix);
     } else {
         std::swprintf(
             buffer,
             bufferCount,
-            L"NDGlass: %d%%（%d%% 減光）",
+            L"NDGlass: %d%%（%d%% 減光）%s",
             effectivePercent,
-            100 - effectivePercent
+            100 - effectivePercent,
+            autoSuffix
         );
     }
 }

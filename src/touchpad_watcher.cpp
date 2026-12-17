@@ -486,12 +486,16 @@ void RunTouchpadThread(
     );
 
     if (hwnd != nullptr) {
+        bool shouldStopNow = false;
         {
             std::lock_guard<std::mutex> lock(g_touchpadMutex);
-            g_touchpadHwnd = hwnd;
+            shouldStopNow = g_touchpadStopRequested.load();
+            if (!shouldStopNow) {
+                g_touchpadHwnd = hwnd;
+            }
         }
 
-        if (g_touchpadStopRequested.load()) {
+        if (shouldStopNow) {
             DestroyWindow(hwnd);
         } else {
             RAWINPUTDEVICE rid{};
@@ -556,10 +560,10 @@ void TouchpadWatcher::Start(
 }
 
 void TouchpadWatcher::Stop() {
-    g_touchpadStopRequested.store(true);
     HWND target = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_touchpadMutex);
+        g_touchpadStopRequested.store(true);
         target = g_touchpadHwnd;
     }
     if (target != nullptr && IsWindow(target)) {

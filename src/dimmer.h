@@ -15,6 +15,14 @@ constexpr int kDefaultMaxGainPercent = 100;
 constexpr int kDefaultStepPercent = 5;
 constexpr int kDefaultToggleGainPercent = 70;
 
+// トグル復帰時に許可する明るさ上限（上限が 100% でも最低 5% は減光した値へ復帰させる）
+inline int ComputeMaxToggleGainPercent(int minGainPercent, int maxGainPercent) {
+    const int cap = (maxGainPercent < (kHardMaxGainPercent - 5))
+        ? maxGainPercent
+        : (kHardMaxGainPercent - 5);
+    return (minGainPercent > cap) ? minGainPercent : cap;
+}
+
 class Dimmer {
 public:
     Dimmer() = default;
@@ -29,14 +37,16 @@ public:
     // 確実に 1.0 (通常表示) と元のカーソル設定へ即時復元してから終了する
     void Shutdown();
 
-    // 起動時・再読み込み時の設定復元（即時適用）
+    // 起動時・再読み込み時の設定復元（smoothTransition 有効かつ animate=true ならなめらかに遷移）
     bool ApplyState(
         int gainPercent,
         bool enabled,
         int lastNonFullGainPercent,
         int minGainPercent,
         int maxGainPercent,
-        bool smoothTransition
+        bool smoothTransition,
+        bool animate = false,
+        double durationOverrideMs = 0.0
     );
 
     // スムーズアニメーションの ON/OFF を切り替える
@@ -47,7 +57,7 @@ public:
     bool SetLimits(int minGainPercent, int maxGainPercent, bool clampCurrent = true);
 
     // 明るさ (%) を直接設定（現在の下限～上限の範囲へクランプし、フィルターを ON にする）
-    bool SetGainPercent(int percent, bool animate = true);
+    bool SetGainPercent(int percent, bool animate = true, double durationOverrideMs = 0.0);
 
     // 内部状態を書き換えずに指定パーセントを即時一時プレビュー適用する（下限 5 秒確認用）
     bool PreviewPercent(int percent);
@@ -57,6 +67,10 @@ public:
 
     // 左クリック用: フィルターの ON/OFF 一時トグル
     bool ToggleEnabled();
+
+    // フルスクリーン自動一時解除（内部設定を保ったまま 100% ⇔ 元の暗さを滑らかに往復する）
+    bool SetTemporaryBypass(bool bypass, double durationMs = 360.0);
+    bool IsTemporaryBypassed() const { return temporaryBypass_; }
 
     // 緊急解除・リセット用: 上限設定に関わらず無条件で 100% へ戻す（緊急時は animate=false で即時 0ms）
     bool Reset(bool animate = false);
@@ -75,16 +89,20 @@ public:
     int GetMinGainPercent() const { return minGainPercent_; }
     int GetMaxGainPercent() const { return maxGainPercent_; }
 
-    // 目標として設定されている実効明るさ (%) を返す（一時 OFF 中は 100）
-    int GetEffectiveGainPercent() const { return enabled_ ? gainPercent_ : kHardMaxGainPercent; }
+    // 目標として設定されている実効明るさ (%) を返す（一時 OFF またはフルスクリーン一時解除中は 100）
+    int GetEffectiveGainPercent() const { return (enabled_ && !temporaryBypass_) ? gainPercent_ : kHardMaxGainPercent; }
+
+    // 補間アニメーション中の現在適用済み明るさ (%) を小数精度で返す（トレイ円弧アニメ用）
+    float GetCurrentAppliedGainPercent() const { return currentAppliedGain_ * 100.0f; }
 
 private:
-    bool TransitionToPercent(int percent, bool animate);
+    bool TransitionToPercent(int percent, bool animate, double durationOverrideMs = 0.0);
     bool ApplyMatrixForGain(float gain, bool keepSoftwareCursor);
     void UpdateSoftwareCursor(bool enable);
 
     bool initialized_ = false;
     bool enabled_ = true;
+    bool temporaryBypass_ = false;
     bool smoothTransition_ = true;
     int minGainPercent_ = kDefaultMinGainPercent;
     int maxGainPercent_ = kDefaultMaxGainPercent;

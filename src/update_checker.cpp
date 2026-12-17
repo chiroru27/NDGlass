@@ -656,6 +656,7 @@ bool DownloadFileWithProgressSync(
     std::vector<BYTE> buffer(16384);
     uint64_t receivedBytes = 0;
     int lastPercent = -1;
+    ULONGLONG lastProgressTick = 0;
     bool ok = true;
 
     for (;;) {
@@ -699,8 +700,13 @@ bool DownloadFileWithProgressSync(
             const int pct = (totalBytes > 0)
                 ? static_cast<int>(std::min<uint64_t>(100, (receivedBytes * 100) / totalBytes))
                 : -1;
-            if (pct != lastPercent || pct < 0) {
+            const ULONGLONG nowTick = GetTickCount64();
+            const bool shouldNotify = (pct >= 0)
+                ? (pct != lastPercent)
+                : (lastProgressTick == 0 || (nowTick - lastProgressTick) >= 80);
+            if (shouldNotify) {
                 lastPercent = pct;
+                lastProgressTick = nowTick;
                 onProgress(pct, receivedBytes, totalBytes);
             }
         }

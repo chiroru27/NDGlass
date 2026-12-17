@@ -10,6 +10,9 @@
 #include <shobjidl.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cwchar>
 #include <vector>
 
 namespace ndglass {
@@ -24,8 +27,171 @@ constexpr wchar_t kIniKeyMinGain[] = L"MinGainPercent";
 constexpr wchar_t kIniKeyMaxGain[] = L"MaxGainPercent";
 constexpr wchar_t kIniKeyStep[] = L"StepPercent";
 constexpr wchar_t kIniKeySmooth[] = L"SmoothTransition";
+constexpr wchar_t kIniKeyFullscreenBypass[] = L"FullscreenBypass";
+constexpr wchar_t kIniKeyAutoNdEnabled[] = L"AutoNdEnabled";
+constexpr wchar_t kIniKeyAutoNdLearn[] = L"AutoNdLearnFromWheel";
+constexpr wchar_t kIniKeyAutoNdLearnTime[] = L"AutoNdLearnTimeOfDay";
+constexpr wchar_t kIniKeyAutoNdTargetApl[] = L"AutoNdTargetApl";
+constexpr wchar_t kIniKeyAutoNdLearnedCount[] = L"AutoNdLearnedCount";
+constexpr wchar_t kIniKeyAutoNdTimeOffsets[] = L"AutoNdTimeOffsets";
+constexpr wchar_t kIniKeyAutoNdSchedEnabled[] = L"AutoNdScheduleEnabled";
+constexpr wchar_t kIniKeyAutoNdStartMin[] = L"AutoNdStartMinutes";
+constexpr wchar_t kIniKeyAutoNdEndMin[] = L"AutoNdEndMinutes";
 
 constexpr wchar_t kStartupShortcutName[] = L"NDGlass.lnk";
+
+bool g_hasPersistedConfig = false;
+AppConfig g_lastPersistedConfig{};
+
+double SanitizeOffsetValue(double v) {
+    if (!std::isfinite(v)) {
+        return 0.0;
+    }
+    const double clamped = std::clamp(v, -kMaxAutoNdTimeOffset, kMaxAutoNdTimeOffset);
+    const double rounded = std::round(clamped * 10.0) / 10.0;
+    return (std::fabs(rounded) < 0.05) ? 0.0 : rounded;
+}
+
+// ロケール非依存の固定小数 ('.' 固定) パース：異常文字やオーバーフローを安全に 0.0 扱いする
+double ParseSignedTenthFixed(const wchar_t* start, const wchar_t* end) {
+    while (start < end && (*start == L' ' || *start == L'\t')) {
+        ++start;
+    }
+    while (end > start && (*(end - 1) == L' ' || *(end - 1) == L'\t')) {
+        --end;
+    }
+    if (start >= end) {
+        return 0.0;
+    }
+
+    int sign = 1;
+    if (*start == L'-') {
+        sign = -1;
+        ++start;
+    } else if (*start == L'+') {
+        ++start;
+    }
+
+    int intPart = 0;
+    bool hasDigit = false;
+    while (start < end && *start >= L'0' && *start <= L'9') {
+        hasDigit = true;
+        if (intPart < 1000) {
+            intPart = intPart * 10 + (*start - L'0');
+        }
+        ++start;
+    }
+
+    int tenthPart = 0;
+    if (start < end && *start == L'.') {
+        ++start;
+        if (start < end && *start >= L'0' && *start <= L'9') {
+            hasDigit = true;
+            tenthPart = (*start - L'0');
+            ++start;
+            if (start < end && *start >= L'5' && *start <= L'9') {
+                tenthPart += 1;
+            }
+        }
+    }
+
+    if (!hasDigit) {
+        return 0.0;
+    }
+
+    const int totalTenths = sign * (intPart * 10 + tenthPart);
+    return SanitizeOffsetValue(static_cast<double>(totalTenths) / 10.0);
+}
+
+std::array<double, kAutoNdTimeSlotCount> ParseTimeOffsets(const wchar_t* text) {
+    std::array<double, kAutoNdTimeSlotCount> result{};
+    if (text == nullptr || text[0] == L'\0') {
+        return result;
+    }
+    // '|' を正式区切りとし、旧形式の ',' もフォールバックで読み取れるようにする
+    const wchar_t* p = text;
+    for (int i = 0; i < kAutoNdTimeSlotCount && *p != L'\0'; ++i) {
+        const wchar_t* tokStart = p;
+        while (*p != L'\0' && *p != L'|' && *p != L',') {
+            ++p;
+        }
+        result[static_cast<size_t>(i)] = ParseSignedTenthFixed(tokStart, p);
+        if (*p == L'|' || *p == L',') {
+            ++p;
+        }
+    }
+    return result;
+}
+
+std::wstring FormatTimeOffsets(const std::array<double, kAutoNdTimeSlotCount>& offsets) {
+    std::wstring out;
+    wchar_t buf[32]{};
+    for (int i = 0; i < kAutoNdTimeSlotCount; ++i) {
+        if (i > 0) {
+            out.push_back(L'|');
+        }
+        const int tenths = static_cast<int>(std::lround(SanitizeOffsetValue(offsets[static_cast<size_t>(i)]) * 10.0));
+        const int absTenths = (tenths < 0) ? -tenths : tenths;
+        const wchar_t* sign = (tenths < 0) ? L"-" : L"";
+        std::swprintf(buf, ARRAYSIZE(buf), L"%s%d.%d", sign, absTenths / 10, absTenths % 10);
+        out += buf;
+    }
+    return out;
+}
+
+bool EqualsConfig(const AppConfig& a, const AppConfig& b) {
+    if (a.gainPercent != b.gainPercent ||
+        a.enabled != b.enabled ||
+        a.lastNonFullGainPercent != b.lastNonFullGainPercent ||
+        a.minGainPercent != b.minGainPercent ||
+        a.maxGainPercent != b.maxGainPercent ||
+        a.stepPercent != b.stepPercent ||
+        a.smoothTransition != b.smoothTransition ||
+        a.fullscreenBypass != b.fullscreenBypass ||
+        a.autoNd.enabled != b.autoNd.enabled ||
+        a.autoNd.learnFromWheel != b.autoNd.learnFromWheel ||
+        a.autoNd.learnTimeOfDay != b.autoNd.learnTimeOfDay ||
+        a.autoNd.targetApl != b.autoNd.targetApl ||
+        a.autoNd.learnedCount != b.autoNd.learnedCount ||
+        a.autoNd.scheduleEnabled != b.autoNd.scheduleEnabled ||
+        a.autoNd.startMinutes != b.autoNd.startMinutes ||
+        a.autoNd.endMinutes != b.autoNd.endMinutes) {
+        return false;
+    }
+    for (size_t i = 0; i < kAutoNdTimeSlotCount; ++i) {
+        if (std::fabs(a.autoNd.timeOffsets[i] - b.autoNd.timeOffsets[i]) >= 0.05) {
+            return false;
+        }
+    }
+    return true;
+}
+
+AppConfig SanitizeConfig(const AppConfig& input) {
+    AppConfig safe = input;
+    safe.minGainPercent = std::clamp(safe.minGainPercent, kHardMinGainPercent, kMaxAllowedMinGainPercent);
+    safe.maxGainPercent = std::clamp(safe.maxGainPercent, kMinAllowedMaxGainPercent, kHardMaxGainPercent);
+    if (safe.minGainPercent >= safe.maxGainPercent) {
+        safe.minGainPercent = safe.maxGainPercent - 1;
+    }
+
+    safe.gainPercent = std::clamp(safe.gainPercent, safe.minGainPercent, kHardMaxGainPercent);
+    if (safe.gainPercent > safe.maxGainPercent && safe.gainPercent < kHardMaxGainPercent) {
+        safe.gainPercent = safe.maxGainPercent;
+    }
+
+    const int maxToggle = ComputeMaxToggleGainPercent(safe.minGainPercent, safe.maxGainPercent);
+    safe.lastNonFullGainPercent = std::clamp(safe.lastNonFullGainPercent, safe.minGainPercent, maxToggle);
+    safe.stepPercent = std::clamp(safe.stepPercent, 1, 25);
+
+    safe.autoNd.targetApl = std::clamp(safe.autoNd.targetApl, kMinAutoNdTargetApl, kMaxAutoNdTargetApl);
+    safe.autoNd.learnedCount = (std::max)(0, safe.autoNd.learnedCount);
+    for (double& off : safe.autoNd.timeOffsets) {
+        off = SanitizeOffsetValue(off);
+    }
+    safe.autoNd.startMinutes = (std::clamp(safe.autoNd.startMinutes, 0, 23 * 60 + 30) / 30) * 30;
+    safe.autoNd.endMinutes = (std::clamp(safe.autoNd.endMinutes, 0, 23 * 60 + 30) / 30) * 30;
+    return safe;
+}
 
 // 親ディレクトリパスを取得する
 std::wstring GetDirectoryName(const std::wstring& path) {
@@ -210,49 +376,100 @@ AppConfig LoadConfig() {
     const int smooth = static_cast<int>(
         GetPrivateProfileIntW(kIniSection, kIniKeySmooth, 1, path.c_str())
     );
+    const int fullscreenBypass = static_cast<int>(
+        GetPrivateProfileIntW(kIniSection, kIniKeyFullscreenBypass, 0, path.c_str())
+    );
+    const int autoNdEnabled = static_cast<int>(
+        GetPrivateProfileIntW(kIniSection, kIniKeyAutoNdEnabled, 0, path.c_str())
+    );
+    const int autoNdLearn = static_cast<int>(
+        GetPrivateProfileIntW(kIniSection, kIniKeyAutoNdLearn, 1, path.c_str())
+    );
+    const int autoNdLearnTime = static_cast<int>(
+        GetPrivateProfileIntW(kIniSection, kIniKeyAutoNdLearnTime, 1, path.c_str())
+    );
+    const int autoNdTarget = static_cast<int>(
+        GetPrivateProfileIntW(kIniSection, kIniKeyAutoNdTargetApl, kDefaultAutoNdTargetApl, path.c_str())
+    );
+    const int autoNdLearnedCount = static_cast<int>(
+        GetPrivateProfileIntW(kIniSection, kIniKeyAutoNdLearnedCount, 0, path.c_str())
+    );
+    wchar_t autoNdOffsetsBuf[256]{};
+    GetPrivateProfileStringW(kIniSection, kIniKeyAutoNdTimeOffsets, L"", autoNdOffsetsBuf, ARRAYSIZE(autoNdOffsetsBuf), path.c_str());
+    const int autoNdSchedEnabled = static_cast<int>(
+        GetPrivateProfileIntW(kIniSection, kIniKeyAutoNdSchedEnabled, 0, path.c_str())
+    );
+    const int autoNdStartMin = static_cast<int>(
+        GetPrivateProfileIntW(kIniSection, kIniKeyAutoNdStartMin, kDefaultAutoNdStartMinutes, path.c_str())
+    );
+    const int autoNdEndMin = static_cast<int>(
+        GetPrivateProfileIntW(kIniSection, kIniKeyAutoNdEndMin, kDefaultAutoNdEndMinutes, path.c_str())
+    );
 
-    config.minGainPercent = std::clamp(minGain, kHardMinGainPercent, kMaxAllowedMinGainPercent);
-    config.maxGainPercent = std::clamp(maxGain, kMinAllowedMaxGainPercent, kHardMaxGainPercent);
-    if (config.minGainPercent >= config.maxGainPercent) {
-        config.minGainPercent = config.maxGainPercent - 1;
-    }
-
-    config.gainPercent = std::clamp(gain, config.minGainPercent, kHardMaxGainPercent);
-    if (config.gainPercent > config.maxGainPercent && config.gainPercent < kHardMaxGainPercent) {
-        config.gainPercent = config.maxGainPercent;
-    }
-
-    const int maxToggle = std::max(config.minGainPercent, std::min(config.maxGainPercent, kHardMaxGainPercent - 5));
-    config.lastNonFullGainPercent = std::clamp(lastNonFull, config.minGainPercent, maxToggle);
+    config.minGainPercent = minGain;
+    config.maxGainPercent = maxGain;
+    config.gainPercent = gain;
+    config.lastNonFullGainPercent = lastNonFull;
     config.enabled = (enabled != 0);
-    config.stepPercent = std::clamp(step, 1, 25);
+    config.stepPercent = step;
     config.smoothTransition = (smooth != 0);
+    config.fullscreenBypass = (fullscreenBypass != 0);
+
+    config.autoNd.enabled = (autoNdEnabled != 0);
+    config.autoNd.learnFromWheel = (autoNdLearn != 0);
+    config.autoNd.learnTimeOfDay = (autoNdLearnTime != 0);
+    config.autoNd.targetApl = autoNdTarget;
+    config.autoNd.learnedCount = autoNdLearnedCount;
+    config.autoNd.timeOffsets = ParseTimeOffsets(autoNdOffsetsBuf);
+    config.autoNd.scheduleEnabled = (autoNdSchedEnabled != 0);
+    config.autoNd.startMinutes = autoNdStartMin;
+    config.autoNd.endMinutes = autoNdEndMin;
+
+    config = SanitizeConfig(config);
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        g_lastPersistedConfig = config;
+        g_hasPersistedConfig = true;
+    } else {
+        g_hasPersistedConfig = false;
+    }
 
     return config;
 }
 
-bool SaveConfig(const AppConfig& config) {
+bool SaveConfig(const AppConfig& config, bool forceWrite) {
     const std::wstring path = GetConfigFilePath();
+    const AppConfig safe = SanitizeConfig(config);
 
-    int safeMin = std::clamp(config.minGainPercent, kHardMinGainPercent, kMaxAllowedMinGainPercent);
-    int safeMax = std::clamp(config.maxGainPercent, kMinAllowedMaxGainPercent, kHardMaxGainPercent);
-    if (safeMin >= safeMax) {
-        safeMin = safeMax - 1;
+    // 既存 INI と内容が完全一致する場合は不要なディスク書き込みをスキップする
+    if (!forceWrite && g_hasPersistedConfig &&
+        EqualsConfig(safe, g_lastPersistedConfig) &&
+        GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return true;
     }
 
-    const int safeGain = std::clamp(config.gainPercent, safeMin, kHardMaxGainPercent);
-    const int maxToggle = std::max(safeMin, std::min(safeMax, kHardMaxGainPercent - 5));
-    const int safeLast = std::clamp(config.lastNonFullGainPercent, safeMin, maxToggle);
-    const int safeStep = std::clamp(config.stepPercent, 1, 25);
-
     bool ok = true;
-    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyMinGain, std::to_wstring(safeMin).c_str(), path.c_str()) != FALSE);
-    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyMaxGain, std::to_wstring(safeMax).c_str(), path.c_str()) != FALSE);
-    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyGain, std::to_wstring(safeGain).c_str(), path.c_str()) != FALSE);
-    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyEnabled, config.enabled ? L"1" : L"0", path.c_str()) != FALSE);
-    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyLastNonFull, std::to_wstring(safeLast).c_str(), path.c_str()) != FALSE);
-    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyStep, std::to_wstring(safeStep).c_str(), path.c_str()) != FALSE);
-    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeySmooth, config.smoothTransition ? L"1" : L"0", path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyMinGain, std::to_wstring(safe.minGainPercent).c_str(), path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyMaxGain, std::to_wstring(safe.maxGainPercent).c_str(), path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyGain, std::to_wstring(safe.gainPercent).c_str(), path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyEnabled, safe.enabled ? L"1" : L"0", path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyLastNonFull, std::to_wstring(safe.lastNonFullGainPercent).c_str(), path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyStep, std::to_wstring(safe.stepPercent).c_str(), path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeySmooth, safe.smoothTransition ? L"1" : L"0", path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyFullscreenBypass, safe.fullscreenBypass ? L"1" : L"0", path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdEnabled, safe.autoNd.enabled ? L"1" : L"0", path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdLearn, safe.autoNd.learnFromWheel ? L"1" : L"0", path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdLearnTime, safe.autoNd.learnTimeOfDay ? L"1" : L"0", path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdTargetApl, std::to_wstring(safe.autoNd.targetApl).c_str(), path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdLearnedCount, std::to_wstring(safe.autoNd.learnedCount).c_str(), path.c_str()) != FALSE);
+    const std::wstring offsetsStr = FormatTimeOffsets(safe.autoNd.timeOffsets);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdTimeOffsets, offsetsStr.c_str(), path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdSchedEnabled, safe.autoNd.scheduleEnabled ? L"1" : L"0", path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdStartMin, std::to_wstring(safe.autoNd.startMinutes).c_str(), path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdEndMin, std::to_wstring(safe.autoNd.endMinutes).c_str(), path.c_str()) != FALSE);
+    if (ok) {
+        g_lastPersistedConfig = safe;
+        g_hasPersistedConfig = true;
+    }
     return ok;
 }
 

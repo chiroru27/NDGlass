@@ -85,6 +85,7 @@ bool Dimmer::Initialize() {
 
 void Dimmer::Shutdown() {
     animating_ = false;
+    temporaryBypass_ = false;
 
     // ソフトウェアカーソル化していた場合は必ず元の設定へ復元する
     UpdateSoftwareCursor(false);
@@ -116,7 +117,9 @@ bool Dimmer::ApplyState(
     int lastNonFullGainPercent,
     int minGainPercent,
     int maxGainPercent,
-    bool smoothTransition
+    bool smoothTransition,
+    bool animate,
+    double durationOverrideMs
 ) {
     NormalizeLimits(minGainPercent, maxGainPercent);
     minGainPercent_ = minGainPercent;
@@ -128,15 +131,16 @@ bool Dimmer::ApplyState(
         gainPercent_ = maxGainPercent_;
     }
 
-    const int maxToggle = std::max(minGainPercent_, std::min(maxGainPercent_, kHardMaxGainPercent - 5));
+    const int maxToggle = ComputeMaxToggleGainPercent(minGainPercent_, maxGainPercent_);
     lastNonFullGainPercent_ = std::clamp(lastNonFullGainPercent, minGainPercent_, maxToggle);
     enabled_ = enabled;
+    temporaryBypass_ = false;
 
     if (gainPercent_ < kHardMaxGainPercent) {
         lastNonFullGainPercent_ = gainPercent_;
     }
 
-    return TransitionToPercent(GetEffectiveGainPercent(), false);
+    return TransitionToPercent(GetEffectiveGainPercent(), animate, durationOverrideMs);
 }
 
 bool Dimmer::SetLimits(int minGainPercent, int maxGainPercent, bool clampCurrent) {
@@ -144,7 +148,7 @@ bool Dimmer::SetLimits(int minGainPercent, int maxGainPercent, bool clampCurrent
     minGainPercent_ = minGainPercent;
     maxGainPercent_ = maxGainPercent;
 
-    const int maxToggle = std::max(minGainPercent_, std::min(maxGainPercent_, kHardMaxGainPercent - 5));
+    const int maxToggle = ComputeMaxToggleGainPercent(minGainPercent_, maxGainPercent_);
     lastNonFullGainPercent_ = std::clamp(lastNonFullGainPercent_, minGainPercent_, maxToggle);
 
     if (clampCurrent && enabled_) {
@@ -157,16 +161,17 @@ bool Dimmer::SetLimits(int minGainPercent, int maxGainPercent, bool clampCurrent
     return TransitionToPercent(GetEffectiveGainPercent(), true);
 }
 
-bool Dimmer::SetGainPercent(int percent, bool animate) {
+bool Dimmer::SetGainPercent(int percent, bool animate, double durationOverrideMs) {
     const int clamped = std::clamp(percent, minGainPercent_, maxGainPercent_);
     gainPercent_ = clamped;
     enabled_ = true;
+    temporaryBypass_ = false;
 
     if (gainPercent_ < kHardMaxGainPercent) {
         lastNonFullGainPercent_ = gainPercent_;
     }
 
-    return TransitionToPercent(gainPercent_, animate);
+    return TransitionToPercent(gainPercent_, animate, durationOverrideMs);
 }
 
 bool Dimmer::PreviewPercent(int percent) {
@@ -201,6 +206,17 @@ bool Dimmer::AdjustBySteps(int steps, int stepPercent) {
 }
 
 bool Dimmer::ToggleEnabled() {
+    if (temporaryBypass_) {
+        // フルスクリーン一時解除中に手動トグルされた場合は、一時解除を終えて元の暗さへ戻す
+        temporaryBypass_ = false;
+        enabled_ = true;
+        if (gainPercent_ >= kHardMaxGainPercent) {
+            const int maxToggle = ComputeMaxToggleGainPercent(minGainPercent_, maxGainPercent_);
+            gainPercent_ = std::clamp(lastNonFullGainPercent_, minGainPercent_, maxToggle);
+        }
+        return TransitionToPercent(gainPercent_, true);
+    }
+
     if (enabled_ && gainPercent_ < kHardMaxGainPercent) {
         // 現在減光中 -> 前回の暗さを記憶したまま一時 OFF (100%)
         lastNonFullGainPercent_ = gainPercent_;
@@ -210,9 +226,17 @@ bool Dimmer::ToggleEnabled() {
 
     // 一時 OFF 中、または 100% 状態 -> 記憶している前回の暗さへ切り替え
     enabled_ = true;
-    const int maxToggle = std::max(minGainPercent_, std::min(maxGainPercent_, kHardMaxGainPercent - 5));
+    const int maxToggle = ComputeMaxToggleGainPercent(minGainPercent_, maxGainPercent_);
     gainPercent_ = std::clamp(lastNonFullGainPercent_, minGainPercent_, maxToggle);
     return TransitionToPercent(gainPercent_, true);
+}
+
+bool Dimmer::SetTemporaryBypass(bool bypass, double durationMs) {
+    if (temporaryBypass_ == bypass) {
+        return true;
+    }
+    temporaryBypass_ = bypass;
+    return TransitionToPercent(GetEffectiveGainPercent(), true, durationMs);
 }
 
 bool Dimmer::Reset(bool animate) {
@@ -222,6 +246,7 @@ bool Dimmer::Reset(bool animate) {
     // 緊急解除・リセットは上限設定に関わらず無条件で 100% (フィルター完全解除) へ戻す
     gainPercent_ = kHardMaxGainPercent;
     enabled_ = true;
+    temporaryBypass_ = false;
     return TransitionToPercent(kHardMaxGainPercent, animate);
 }
 
@@ -232,7 +257,7 @@ bool Dimmer::Reapply() {
     return TransitionToPercent(GetEffectiveGainPercent(), false);
 }
 
-bool Dimmer::TransitionToPercent(int percent, bool animate) {
+bool Dimmer::TransitionToPercent(int percent, bool animate, double durationOverrideMs) {
     if (!initialized_) {
         return false;
     }
@@ -253,9 +278,13 @@ bool Dimmer::TransitionToPercent(int percent, bool animate) {
     animTargetGain_ = targetGain;
     animStartTimeMs_ = NowMs();
 
-    // 変化量に応じた自然な所要時間（5% 変化で約 140ms、大きなトグルで約 200ms）
-    const double diff = static_cast<double>(std::fabs(animTargetGain_ - animStartGain_));
-    animDurationMs_ = std::clamp(125.0 + diff * 260.0, 135.0, 210.0);
+    if (durationOverrideMs > 0.0) {
+        animDurationMs_ = std::clamp(durationOverrideMs, 80.0, 1500.0);
+    } else {
+        // 変化量に応じた自然な所要時間（5% 変化で約 140ms、大きなトグルで約 200ms）
+        const double diff = static_cast<double>(std::fabs(animTargetGain_ - animStartGain_));
+        animDurationMs_ = std::clamp(125.0 + diff * 260.0, 135.0, 210.0);
+    }
     animating_ = true;
 
     // 減光開始時は先行してソフトウェアカーソルへ切り替えておく（フェード開始直後のカーソル光り防止）

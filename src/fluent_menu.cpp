@@ -74,6 +74,7 @@ struct FluentMenuState {
 
     int hoverIndex = -1;
     int pressedIndex = -1;
+    bool mouseTracking = false;
     UINT selectedCommand = 0;
     bool done = false;
 
@@ -388,19 +389,24 @@ LRESULT CALLBACK FluentMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                     st->hoverIndex = idx;
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
-                TRACKMOUSEEVENT tme{};
-                tme.cbSize = sizeof(tme);
-                tme.dwFlags = TME_LEAVE;
-                tme.hwndTrack = hwnd;
-                TrackMouseEvent(&tme);
+                if (!st->mouseTracking) {
+                    TRACKMOUSEEVENT tme{};
+                    tme.cbSize = sizeof(tme);
+                    tme.dwFlags = TME_LEAVE;
+                    tme.hwndTrack = hwnd;
+                    st->mouseTracking = (TrackMouseEvent(&tme) != FALSE);
+                }
             }
             return 0;
         }
 
         case WM_MOUSELEAVE: {
-            if (st != nullptr && st->hoverIndex != -1) {
-                st->hoverIndex = -1;
-                InvalidateRect(hwnd, nullptr, FALSE);
+            if (st != nullptr) {
+                st->mouseTracking = false;
+                if (st->hoverIndex != -1) {
+                    st->hoverIndex = -1;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
             }
             return 0;
         }

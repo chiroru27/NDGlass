@@ -4,8 +4,8 @@
 IDI_APP_ICON ICON "NDGlass.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,0,0
- PRODUCTVERSION 1,0,0,0
+ FILEVERSION 1,1,0,0
+ PRODUCTVERSION 1,1,0,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -22,12 +22,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "chiroru"
             VALUE "FileDescription", "NDGlass - Windows 11 HDR Variable ND Filter"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", "1.1.0.0"
             VALUE "InternalName", "NDGlass"
             VALUE "LegalCopyright", "Copyright (c) 2026 chiroru"
             VALUE "OriginalFilename", "NDGlass.exe"
             VALUE "ProductName", "NDGlass"
-            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "ProductVersion", "1.1.0.0"
         END
     END
     BLOCK "VarFileInfo"

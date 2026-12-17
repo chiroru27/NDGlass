@@ -1,0 +1,199 @@
+#pragma once
+
+#include <windows.h>
+
+#include <array>
+#include <memory>
+
+// Windows Graphics Capture (WGC・Windows 11 枠なしモード) を用いた学習型オート ND
+// ・DXGI Desktop Duplication を使わないため、Netflix 等の HDR/DRM 再生・全画面往復でも暗転しない
+// ・オート ND が OFF または指定時間帯外のあいだは WGC セッションを完全解放して負荷ゼロを維持する
+// ・レジストリ書き込み一切なし（学習結果は NDGlass.ini に保存）
+
+namespace ndglass {
+
+constexpr int kAutoNdScaleMax = 100;
+constexpr int kMinAutoNdTargetApl = 10;
+constexpr int kMaxAutoNdTargetApl = 95;
+constexpr int kDefaultAutoNdTargetApl = 65;
+constexpr int kDefaultAutoNdStartMinutes = 19 * 60; // 19:00
+constexpr int kDefaultAutoNdEndMinutes = 7 * 60;    // 07:00
+constexpr int kAutoNdTimeSlotCount = 8;             // 3 時間刻み (0, 3, 6, 9, 12, 15, 18, 21 時)
+constexpr double kMaxAutoNdTimeOffset = 25.0;       // 時間帯ごとの最大補正幅 (-25 .. +25)
+
+// WGC が取得する減光前の生輝度 (0..100) と現在の明るさ (%) から、実効画面光量 (0..100) を算出する
+inline double ComputeEffectiveAutoNdApl(double rawP80, int effectiveGainPercent) {
+    const double g = (effectiveGainPercent < 0)
+        ? 0.0
+        : ((effectiveGainPercent > 100) ? 100.0 : static_cast<double>(effectiveGainPercent));
+    const double eff = rawP80 * (g / 100.0);
+    return (eff < 0.0) ? 0.0 : ((eff > 100.0) ? 100.0 : eff);
+}
+
+// ライブゲージ上で「目標上限を超過している」と判定するしきい値
+inline double ComputeAutoNdOverThreshold(int targetApl) {
+    const double v = static_cast<double>(targetApl) + 2.5;
+    return (v < 98.0) ? v : 98.0;
+}
+
+enum class AutoNdLiveState {
+    Disabled,
+    OutsideSchedule,
+    PausedByDimmerOff,
+    PausedByReset,
+    PausedByFullscreen,
+    Running,
+};
+
+struct AutoNdSettings {
+    bool enabled = false;
+    bool learnFromWheel = true;
+    bool learnTimeOfDay = true;
+    int targetApl = kDefaultAutoNdTargetApl;
+    int learnedCount = 0;
+    std::array<double, kAutoNdTimeSlotCount> timeOffsets{}; // 0, 3, 6, 9, 12, 15, 18, 21 時の補正値
+    bool scheduleEnabled = false;
+    int startMinutes = kDefaultAutoNdStartMinutes; // 0..1410 (30 分刻み)
+    int endMinutes = kDefaultAutoNdEndMinutes;     // 0..1410 (30 分刻み)
+};
+
+// 指定時刻（0..1439 分）の時間帯オフセットを 8 点コサイン補間で算出する（learnTimeOfDay=false 時は 0.0）
+double ComputeAutoNdTimeOffsetAtMinute(const AutoNdSettings& settings, int minuteOfDay);
+
+// 現在時刻の時間帯オフセットを算出する
+double GetCurrentAutoNdTimeOffset(const AutoNdSettings& settings);
+
+// 現在時刻の実効目標上限（全体基準 + 時間帯補正、10..95 クランプ済み）を返す
+int GetEffectiveAutoNdTargetApl(const AutoNdSettings& settings);
+
+struct AutoNdTickResult {
+    bool requestGainChange = false;
+    int nextGainPercent = 100;
+    bool targetLearned = false;
+    int learnedTargetApl = kDefaultAutoNdTargetApl;
+    int learnedCount = 0;
+    bool scheduleStateChanged = false;
+};
+
+// 最前面ウィンドウがモニター全体を覆うフルスクリーン表示か判定する（デスクトップ・タスクバー除外）
+bool IsForegroundWindowFullscreen(HWND* outHwnd = nullptr);
+
+// 最前面ウィンドウのアプリ自身が音声を出力中か WASAPI で判定する（Chrome 等の子プロセス対応）
+bool IsForegroundAppPlayingAudio(HWND fgHwnd);
+
+class AutoNdController {
+public:
+    AutoNdController();
+    ~AutoNdController();
+
+    AutoNdController(const AutoNdController&) = delete;
+    AutoNdController& operator=(const AutoNdController&) = delete;
+
+    // 設定を適用する（OFF または時間帯外なら即座に WGC を解放する）
+    void ApplySettings(const AutoNdSettings& settings);
+    const AutoNdSettings& GetSettings() const { return settings_; }
+
+    // 終了時に WGC / D3D11 リソースを確実に解放する
+    void Shutdown();
+
+    // ディスプレイ構成変更・スリープ復帰時に WGC を安全再初期化予約する
+    void NotifyDisplayChange();
+
+    // 現在時刻がスケジュール時間帯内か（スケジュール OFF 時は常に true）
+    bool IsWithinScheduleNow() const;
+
+    // オート ND が現在アクティブ稼働中か（enabled かつ時間帯内）
+    bool IsActivelyRunning() const { return settings_.enabled && IsWithinScheduleNow(); }
+
+    // 手動ホイール／タッチパッド操作を通知する（同じ画面では手動値を尊重し、自動学習を予約）
+    void NotifyManualAdjustment(int prevEffectiveGain, int newEffectiveGain);
+
+    // 緊急解除・リセット時に自動調光を一時停止する（再操作または設定変更まで再減光しない）
+    void NotifyEmergencyReset();
+
+    // INI 再読み込み時に一時停止・ラッチ状態をクリーンにリセットする
+    void ResetRuntimeLocks();
+
+    // トレイ左クリックでのトグル操作を通知する（減光再開時は緊急解除の一時停止を解除）
+    void NotifyResumeFromManualToggle(bool dimmerEnabled);
+
+    bool IsEmergencyPaused() const { return emergencyPaused_; }
+
+    // 定期ティック（約 400ms 間隔でメインループから呼ぶ）
+    AutoNdTickResult Tick(
+        int currentEffectiveGain,
+        bool dimmerEnabled,
+        bool fullscreenBypassActive,
+        int minGain,
+        int maxGain
+    );
+
+    // 現在の減光後の実効画面光量を計測し、目標上限として手動学習する
+    bool LearnCurrentScreenNow(int currentEffectiveGain, int& outTargetApl, int& outLearnedCount);
+
+    // 学習データ（目標上限と学習回数）を既定値へリセットする
+    void ResetLearning();
+
+    // 直近で WGC が計測した減光前の生 P80 輝度 (0..100) を取得する
+    double GetLastRawP80() const { return lastRawP80_; }
+    bool HasValidSample() const { return hasValidSample_; }
+
+    // 設定画面「オート ND」タブが開いているとき用のライブサンプリング（生 P80）と終了解放
+    bool SampleOnceForPreview(double& outRawP80);
+    void EndPreview();
+
+    // フルスクリーン動画・ゲーム判定（F11 の静止 Web ページを除外し、動画・ゲームのみ一時解除）
+    bool UpdateFullscreenMediaBypassState();
+    void ResetFullscreenMediaLatch();
+    // フルスクリーン一時解除中に手動操作された場合、同じ全画面中は再バイパスしない
+    void SuppressFullscreenBypassForCurrentWindow();
+
+private:
+    bool EnsureWgcInitialized();
+    void ReleaseWgc();
+    bool MeasureCurrentP80(double& outP80, bool& outNewFrame, double* outChangedRatio = nullptr, double* outExactBlackRatio = nullptr);
+    bool IsForegroundAppPlayingAudioCached(HWND fgHwnd);
+
+    AutoNdSettings settings_;
+
+    struct WgcImpl;
+    struct AudioCache;
+    std::unique_ptr<WgcImpl> wgc_;
+    std::unique_ptr<AudioCache> audioCache_;
+    ULONGLONG lastInitAttemptTick_ = 0;
+
+    double lastRawP80_ = 0.0;
+    double lastChangedRatio_ = 0.0;
+    double lastExactBlackRatio_ = 0.0;
+    unsigned long long sampleSeq_ = 0;
+    ULONGLONG lastSampleTick_ = 0;
+    bool hasValidSample_ = false;
+    bool wasWithinSchedule_ = false;
+    bool autoDimActive_ = false;
+    bool emergencyPaused_ = false;
+
+    // 手動操作後の猶予・同一画面アンカー・連続スクロール自動学習予約
+    ULONGLONG manualPauseUntilTick_ = 0;
+    bool manualAnchorActive_ = false;
+    double manualAnchorRawP80_ = 0.0;
+    ULONGLONG manualAnchorSetTick_ = 0;
+    bool pendingLearn_ = false;
+    ULONGLONG pendingLearnAtTick_ = 0;
+    int manualSessionStartGain_ = 100;
+    bool hasManualSessionStart_ = false;
+
+    // WGC 前フレーム保持（動画の連続ピクセル変化検知用）
+    double prevGridLuma_[32 * 18]{};
+    bool hasPrevGridLuma_ = false;
+
+    // フルスクリーン動画・ゲーム判定ラッチ（全画面中の一時停止で暗く戻らないように維持）
+    bool fullscreenMediaLatched_ = false;
+    HWND fullscreenLatchedHwnd_ = nullptr;
+    HWND fullscreenManualSuppressedHwnd_ = nullptr;
+    int fullscreenMotionStreak_ = 0;
+    int fullscreenBlackStreak_ = 0;
+    unsigned long long lastFsConsumedSeq_ = 0;
+    bool previewActive_ = false;
+};
+
+} // namespace ndglass
