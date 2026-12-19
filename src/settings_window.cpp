@@ -55,6 +55,7 @@ constexpr int kIdLblCopyright = 2012;
 constexpr int kIdChkAutoNdEnabled = 2030;
 constexpr int kIdChkAutoNdLearn = 2031;
 constexpr int kIdChkAutoNdLearnTime = 2039;
+constexpr int kIdChkAutoNdSlowBrighten = 2040;
 constexpr int kIdChkAutoNdSched = 2032;
 constexpr int kIdCmbAutoNdStart = 2033;
 constexpr int kIdCmbAutoNdEnd = 2034;
@@ -2436,7 +2437,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
         grpAutoNdMain_ = addAutoNd(CreateWindowExW(
             0, L"BUTTON", L"オート ND（自動調光）",
             WS_CHILD | BS_GROUPBOX,
-            gx, pageY, gw, Scale(138),
+            gx, pageY, gw, Scale(154),
             hwnd, nullptr, hInstance_, nullptr
         ));
         setFont(grpAutoNdMain_, uiFont_);
@@ -2444,7 +2445,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
         chkAutoNdEnabled_ = addAutoNd(CreateWindowExW(
             0, L"BUTTON", L"オート ND を有効にする",
             WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
-            ix, pageY + Scale(24), gw - Scale(32), Scale(22),
+            ix, pageY + Scale(22), gw - Scale(32), Scale(21),
             hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdChkAutoNdEnabled)), hInstance_, nullptr
         ));
         setFont(chkAutoNdEnabled_, uiFont_);
@@ -2452,7 +2453,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
         chkAutoNdLearn_ = addAutoNd(CreateWindowExW(
             0, L"BUTTON", L"ユーザー操作による好みの明るさ変更を学習する",
             WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
-            ix, pageY + Scale(50), gw - Scale(32), Scale(22),
+            ix, pageY + Scale(46), gw - Scale(32), Scale(21),
             hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdChkAutoNdLearn)), hInstance_, nullptr
         ));
         setFont(chkAutoNdLearn_, uiFont_);
@@ -2460,15 +2461,23 @@ void SettingsWindow::CreateControls(HWND hwnd) {
         chkAutoNdLearnTime_ = addAutoNd(CreateWindowExW(
             0, L"BUTTON", L"時間帯ごとの明るさ変更を学習する",
             WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
-            ix + Scale(20), pageY + Scale(75), gw - Scale(52), Scale(22),
+            ix + Scale(20), pageY + Scale(69), gw - Scale(52), Scale(21),
             hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdChkAutoNdLearnTime)), hInstance_, nullptr
         ));
         setFont(chkAutoNdLearnTime_, uiFont_);
 
+        chkAutoNdSlowBrighten_ = addAutoNd(CreateWindowExW(
+            0, L"BUTTON", L"明るさを上げるときはゆっくり変化させる",
+            WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
+            ix, pageY + Scale(93), gw - Scale(32), Scale(21),
+            hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdChkAutoNdSlowBrighten)), hInstance_, nullptr
+        ));
+        setFont(chkAutoNdSlowBrighten_, uiFont_);
+
         chkAutoNdSched_ = addAutoNd(CreateWindowExW(
             0, L"BUTTON", L"指定した時間帯のみ有効:",
             WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
-            ix, pageY + Scale(103), Scale(186), Scale(24),
+            ix, pageY + Scale(120), Scale(186), Scale(24),
             hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdChkAutoNdSched)), hInstance_, nullptr
         ));
         setFont(chkAutoNdSched_, uiFont_);
@@ -2476,7 +2485,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
         cmbAutoNdStart_ = addAutoNd(CreateWindowExW(
             0, L"COMBOBOX", L"",
             WS_CHILD | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
-            ix + Scale(190), pageY + Scale(101), Scale(82), Scale(220),
+            ix + Scale(190), pageY + Scale(118), Scale(82), Scale(220),
             hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdCmbAutoNdStart)), hInstance_, nullptr
         ));
         setFont(cmbAutoNdStart_, uiFont_);
@@ -2484,7 +2493,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
         lblAutoNdTilde_ = addAutoNd(CreateWindowExW(
             0, L"STATIC", L"〜",
             WS_CHILD | SS_CENTER | SS_NOPREFIX,
-            ix + Scale(274), pageY + Scale(105), Scale(22), Scale(20),
+            ix + Scale(274), pageY + Scale(122), Scale(22), Scale(20),
             hwnd, nullptr, hInstance_, nullptr
         ));
         setFont(lblAutoNdTilde_, uiFont_);
@@ -2492,7 +2501,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
         cmbAutoNdEnd_ = addAutoNd(CreateWindowExW(
             0, L"COMBOBOX", L"",
             WS_CHILD | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
-            ix + Scale(298), pageY + Scale(101), Scale(82), Scale(220),
+            ix + Scale(298), pageY + Scale(118), Scale(82), Scale(220),
             hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdCmbAutoNdEnd)), hInstance_, nullptr
         ));
         setFont(cmbAutoNdEnd_, uiFont_);
@@ -2506,11 +2515,11 @@ void SettingsWindow::CreateControls(HWND hwnd) {
         }
 
         // 2. 明るさ上限の調整・学習グループ（リアルタイム画面光量バー＋目標上限つまみ統合）
-        const int liveY = pageY + Scale(148);
+        const int liveY = pageY + Scale(162);
         grpAutoNdLive_ = addAutoNd(CreateWindowExW(
             0, L"BUTTON", L"明るさ上限の調整・学習",
             WS_CHILD | BS_GROUPBOX,
-            gx, liveY, gw, Scale(240),
+            gx, liveY, gw, Scale(226),
             hwnd, nullptr, hInstance_, nullptr
         ));
         setFont(grpAutoNdLive_, uiFont_);
@@ -2518,7 +2527,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
         lblAutoNdCurrent_ = addAutoNd(CreateWindowExW(
             0, L"STATIC", L"現在の画面光量: --",
             WS_CHILD | SS_LEFT | SS_NOPREFIX,
-            ix, liveY + Scale(24), Scale(182), Scale(20),
+            ix, liveY + Scale(22), Scale(182), Scale(20),
             hwnd, nullptr, hInstance_, nullptr
         ));
         setFont(lblAutoNdCurrent_, uiFont_);
@@ -2526,7 +2535,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
         lblAutoNdTargetValue_ = addAutoNd(CreateWindowExW(
             0, L"STATIC", L"",
             WS_CHILD | SS_RIGHT | SS_NOPREFIX,
-            gx + gw - Scale(240), liveY + Scale(24), Scale(224), Scale(20),
+            gx + gw - Scale(240), liveY + Scale(22), Scale(224), Scale(20),
             hwnd, nullptr, hInstance_, nullptr
         ));
         setFont(lblAutoNdTargetValue_, boldFont_);
@@ -2534,14 +2543,14 @@ void SettingsWindow::CreateControls(HWND hwnd) {
         autoNdSlider_ = addAutoNd(CreateWindowExW(
             0, kAutoNdSliderClass, L"",
             WS_CHILD,
-            gx + Scale(12), liveY + Scale(48), gw - Scale(24), Scale(54),
+            gx + Scale(12), liveY + Scale(44), gw - Scale(24), Scale(54),
             hwnd, nullptr, hInstance_, this
         ));
 
         lblAutoNdLiveStatus_ = addAutoNd(CreateWindowExW(
             0, L"STATIC", L"状態: 停止中",
             WS_CHILD | SS_LEFT | SS_NOPREFIX,
-            ix, liveY + Scale(108), gw - Scale(32), Scale(20),
+            ix, liveY + Scale(102), gw - Scale(32), Scale(20),
             hwnd, nullptr, hInstance_, nullptr
         ));
         setFont(lblAutoNdLiveStatus_, helpFont_);
@@ -2550,7 +2559,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
         btnAutoNdLearnNow_ = addAutoNd(CreateWindowExW(
             0, L"BUTTON", L"今の明るさを基準として学習",
             WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
-            ix, liveY + Scale(136), Scale(204), uBtnH,
+            ix, liveY + Scale(128), Scale(204), uBtnH,
             hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnAutoNdLearnNow)), hInstance_, nullptr
         ));
         setFont(btnAutoNdLearnNow_, uiFont_);
@@ -2558,7 +2567,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
         btnAutoNdResetLearn_ = addAutoNd(CreateWindowExW(
             0, L"BUTTON", L"学習をリセット",
             WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
-            ix + Scale(214), liveY + Scale(136), Scale(126), uBtnH,
+            ix + Scale(214), liveY + Scale(128), Scale(126), uBtnH,
             hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnAutoNdResetLearn)), hInstance_, nullptr
         ));
         setFont(btnAutoNdResetLearn_, uiFont_);
@@ -2568,7 +2577,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
             L"※ 色付きバー（現在の画面）がつまみ（目標上限）を超えると自動で減光し、\r\n"
             L"　下回ると元の明るさへ戻ります（一時 OFF・緊急解除中は一時停止）。",
             WS_CHILD | SS_LEFT | SS_NOPREFIX,
-            ix, liveY + Scale(176), gw - Scale(32), Scale(40),
+            ix, liveY + Scale(166), gw - Scale(32), Scale(40),
             hwnd, nullptr, hInstance_, nullptr
         ));
         setFont(lblAutoNdHint_, helpFont_);
@@ -2919,6 +2928,7 @@ void SettingsWindow::UpdateAutoNdUi() {
     SendMessageW(chkAutoNdLearn_, BM_SETCHECK, currentAutoNd_.learnFromWheel ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(chkAutoNdLearnTime_, BM_SETCHECK, currentAutoNd_.learnTimeOfDay ? BST_CHECKED : BST_UNCHECKED, 0);
     EnableWindow(chkAutoNdLearnTime_, currentAutoNd_.learnFromWheel ? TRUE : FALSE);
+    SendMessageW(chkAutoNdSlowBrighten_, BM_SETCHECK, currentAutoNd_.slowBrighten ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(chkAutoNdSched_, BM_SETCHECK, currentAutoNd_.scheduleEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
 
     const int startIdx = ClampInt(currentAutoNd_.startMinutes / 30, 0, 47);
@@ -3413,6 +3423,13 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     }
                     UpdateAutoNdTargetDisplay();
                     RefreshAutoNdLiveMeter();
+                    return 0;
+
+                case kIdChkAutoNdSlowBrighten:
+                    currentAutoNd_.slowBrighten = (SendMessageW(chkAutoNdSlowBrighten_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    if (callbacks_.onCommitAutoNd) {
+                        callbacks_.onCommitAutoNd(currentAutoNd_);
+                    }
                     return 0;
 
                 case kIdChkAutoNdSched:

@@ -49,6 +49,7 @@ struct AutoNdSettings {
     bool enabled = false;
     bool learnFromWheel = true;
     bool learnTimeOfDay = true;
+    bool slowBrighten = true;
     int targetApl = kDefaultAutoNdTargetApl;
     int learnedCount = 0;
     std::array<double, kAutoNdTimeSlotCount> timeOffsets{}; // 0, 3, 6, 9, 12, 15, 18, 21 時の補正値

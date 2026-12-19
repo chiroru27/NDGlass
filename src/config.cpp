@@ -31,6 +31,7 @@ constexpr wchar_t kIniKeyFullscreenBypass[] = L"FullscreenBypass";
 constexpr wchar_t kIniKeyAutoNdEnabled[] = L"AutoNdEnabled";
 constexpr wchar_t kIniKeyAutoNdLearn[] = L"AutoNdLearnFromWheel";
 constexpr wchar_t kIniKeyAutoNdLearnTime[] = L"AutoNdLearnTimeOfDay";
+constexpr wchar_t kIniKeyAutoNdSlowBrighten[] = L"AutoNdSlowBrighten";
 constexpr wchar_t kIniKeyAutoNdTargetApl[] = L"AutoNdTargetApl";
 constexpr wchar_t kIniKeyAutoNdLearnedCount[] = L"AutoNdLearnedCount";
 constexpr wchar_t kIniKeyAutoNdTimeOffsets[] = L"AutoNdTimeOffsets";
@@ -151,6 +152,7 @@ bool EqualsConfig(const AppConfig& a, const AppConfig& b) {
         a.autoNd.enabled != b.autoNd.enabled ||
         a.autoNd.learnFromWheel != b.autoNd.learnFromWheel ||
         a.autoNd.learnTimeOfDay != b.autoNd.learnTimeOfDay ||
+        a.autoNd.slowBrighten != b.autoNd.slowBrighten ||
         a.autoNd.targetApl != b.autoNd.targetApl ||
         a.autoNd.learnedCount != b.autoNd.learnedCount ||
         a.autoNd.scheduleEnabled != b.autoNd.scheduleEnabled ||
@@ -388,6 +390,9 @@ AppConfig LoadConfig() {
     const int autoNdLearnTime = static_cast<int>(
         GetPrivateProfileIntW(kIniSection, kIniKeyAutoNdLearnTime, 1, path.c_str())
     );
+    const int autoNdSlowBrighten = static_cast<int>(
+        GetPrivateProfileIntW(kIniSection, kIniKeyAutoNdSlowBrighten, 1, path.c_str())
+    );
     const int autoNdTarget = static_cast<int>(
         GetPrivateProfileIntW(kIniSection, kIniKeyAutoNdTargetApl, kDefaultAutoNdTargetApl, path.c_str())
     );
@@ -418,6 +423,7 @@ AppConfig LoadConfig() {
     config.autoNd.enabled = (autoNdEnabled != 0);
     config.autoNd.learnFromWheel = (autoNdLearn != 0);
     config.autoNd.learnTimeOfDay = (autoNdLearnTime != 0);
+    config.autoNd.slowBrighten = (autoNdSlowBrighten != 0);
     config.autoNd.targetApl = autoNdTarget;
     config.autoNd.learnedCount = autoNdLearnedCount;
     config.autoNd.timeOffsets = ParseTimeOffsets(autoNdOffsetsBuf);
@@ -459,6 +465,7 @@ bool SaveConfig(const AppConfig& config, bool forceWrite) {
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdEnabled, safe.autoNd.enabled ? L"1" : L"0", path.c_str()) != FALSE);
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdLearn, safe.autoNd.learnFromWheel ? L"1" : L"0", path.c_str()) != FALSE);
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdLearnTime, safe.autoNd.learnTimeOfDay ? L"1" : L"0", path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdSlowBrighten, safe.autoNd.slowBrighten ? L"1" : L"0", path.c_str()) != FALSE);
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdTargetApl, std::to_wstring(safe.autoNd.targetApl).c_str(), path.c_str()) != FALSE);
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdLearnedCount, std::to_wstring(safe.autoNd.learnedCount).c_str(), path.c_str()) != FALSE);
     const std::wstring offsetsStr = FormatTimeOffsets(safe.autoNd.timeOffsets);

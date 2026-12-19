@@ -16,7 +16,7 @@
 
 namespace ndglass {
 
-constexpr wchar_t kAppVersion[] = L"1.1.0";
+constexpr wchar_t kAppVersion[] = L"1.1.1";
 constexpr wchar_t kRepoUrl[] = L"https://github.com/chiroru27/NDGlass";
 constexpr wchar_t kReleasesUrl[] = L"https://github.com/chiroru27/NDGlass/releases";
 

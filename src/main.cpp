@@ -11,6 +11,7 @@
 #include <gdiplus.h>
 #include <shellapi.h>
 
+#include <cmath>
 #include <cwctype>
 #include <string>
 
@@ -220,7 +221,7 @@ void ApplyWheelDelta(HWND hwnd, int delta) {
         if (g_app->dimmer.IsTemporaryBypassed()) {
             g_app->autoNd.SuppressFullscreenBypassForCurrentWindow();
         }
-        const int prevGain = g_app->dimmer.GetEffectiveGainPercent();
+        const int prevGain = g_app->dimmer.GetWheelBaseGainPercent();
         g_app->dimmer.AdjustBySteps(steps, g_app->config.stepPercent);
         const int newGain = g_app->dimmer.GetEffectiveGainPercent();
         g_app->autoNd.NotifyManualAdjustment(prevGain, newGain);
@@ -303,6 +304,7 @@ void OpenSettingsDialog(HWND mainHwnd) {
             g_app->config.smoothTransition = smoothTransition;
             g_app->dimmer.SetSmoothTransition(smoothTransition);
             SyncAnimationTimer(mainHwnd);
+            SyncTrayVisual();
             PersistConfigNow(mainHwnd);
         }
     };
@@ -376,7 +378,8 @@ void OpenSettingsDialog(HWND mainHwnd) {
             hasSample = g_app->autoNd.SampleOnceForPreview(rawP80);
         }
         if (hasSample) {
-            outEffectiveApl = ndglass::ComputeEffectiveAutoNdApl(rawP80, g_app->dimmer.GetEffectiveGainPercent());
+            const int liveGain = static_cast<int>(std::lround(g_app->dimmer.GetCurrentAppliedGainPercent()));
+            outEffectiveApl = ndglass::ComputeEffectiveAutoNdApl(rawP80, liveGain);
         }
         return hasSample;
     };
@@ -663,17 +666,19 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             } else if (wParam == kAutoNdTimerId && g_app != nullptr) {
                 if (!g_app->settingsWindow.IsConfirming()) {
+                    const int prevEffectiveGain = g_app->dimmer.GetEffectiveGainPercent();
                     const ndglass::AutoNdTickResult res = g_app->autoNd.Tick(
-                        g_app->dimmer.GetEffectiveGainPercent(),
+                        prevEffectiveGain,
                         g_app->dimmer.IsEnabled(),
                         g_app->dimmer.IsTemporaryBypassed(),
                         g_app->dimmer.GetMinGainPercent(),
                         g_app->dimmer.GetMaxGainPercent()
                     );
                     if (res.requestGainChange) {
-                        // オート ND による自動遷移は目に優しいゆっくり補間 (520ms)
+                        // 下げるときはスッと (520ms / Ease-Out)、上げるときはオプション有効ならじわっと (10000ms / Ease-In-Out) 補間
                         // 自動調光ごとの頻繁なディスク書き込みは避け、終了時・手動操作時・学習時に保存する
-                        g_app->dimmer.SetGainPercent(res.nextGainPercent, true, 520.0);
+                        const bool slowUp = (res.nextGainPercent > prevEffectiveGain) && g_app->config.autoNd.slowBrighten;
+                        g_app->dimmer.SetGainPercent(res.nextGainPercent, true, slowUp ? 10000.0 : 520.0, slowUp);
                         SyncAnimationTimer(hwnd);
                         SyncTrayVisual();
                     } else if (res.scheduleStateChanged) {

@@ -57,7 +57,7 @@ public:
     bool SetLimits(int minGainPercent, int maxGainPercent, bool clampCurrent = true);
 
     // 明るさ (%) を直接設定（現在の下限～上限の範囲へクランプし、フィルターを ON にする）
-    bool SetGainPercent(int percent, bool animate = true, double durationOverrideMs = 0.0);
+    bool SetGainPercent(int percent, bool animate = true, double durationOverrideMs = 0.0, bool useEaseInOut = false);
 
     // 内部状態を書き換えずに指定パーセントを即時一時プレビュー適用する（下限 5 秒確認用）
     bool PreviewPercent(int percent);
@@ -95,8 +95,11 @@ public:
     // 補間アニメーション中の現在適用済み明るさ (%) を小数精度で返す（トレイ円弧アニメ用）
     float GetCurrentAppliedGainPercent() const { return currentAppliedGain_ * 100.0f; }
 
+    // 手動スクロールの起点となる明るさ (%) を返す（1 秒以上のゆっくり補間中は現在表示値を起点にする）
+    int GetWheelBaseGainPercent() const;
+
 private:
-    bool TransitionToPercent(int percent, bool animate, double durationOverrideMs = 0.0);
+    bool TransitionToPercent(int percent, bool animate, double durationOverrideMs = 0.0, bool useEaseInOut = false);
     bool ApplyMatrixForGain(float gain, bool keepSoftwareCursor);
     void UpdateSoftwareCursor(bool enable);
 
@@ -115,6 +118,7 @@ private:
     float animTargetGain_ = 1.0f;
     double animStartTimeMs_ = 0.0;
     double animDurationMs_ = 160.0;
+    bool animUseEaseInOut_ = false;
     bool animating_ = false;
 
     // 減光中のみソフトウェアカーソルへ自動切替するための状態管理（レジストリ不使用）

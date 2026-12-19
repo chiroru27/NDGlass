@@ -966,7 +966,7 @@ AutoNdTickResult AutoNdController::Tick(
         manualAnchorSetTick_ = now;
 
         const double curEffectiveTarget = static_cast<double>(GetEffectiveAutoNdTargetApl(settings_));
-        const bool validDarken = (totalDelta < 0 && effectiveP80 >= 8.0);
+        const bool validDarken = (totalDelta < 0 && effectiveP80 >= 8.0 && effectiveP80 < curEffectiveTarget);
         const bool validBrighten = (totalDelta > 0 && effectiveP80 > curEffectiveTarget);
         if (validDarken || validBrighten) {
             if (settings_.learnedCount == 0) {
@@ -1018,16 +1018,6 @@ AutoNdTickResult AutoNdController::Tick(
     }
     hasManualSessionStart_ = false;
 
-    // 同じ画面を見続けている間はユーザーの手動調整値を維持し、別画面切替または 15 分経過で自動追従を再開
-    if (manualAnchorActive_) {
-        constexpr ULONGLONG kManualAnchorTimeoutMs = 15ULL * 60ULL * 1000ULL;
-        if ((now - manualAnchorSetTick_) < kManualAnchorTimeoutMs &&
-            std::fabs(rawP80 - manualAnchorRawP80_) < 12.0) {
-            return result;
-        }
-        manualAnchorActive_ = false;
-    }
-
     // 2. 生輝度 (rawP80) と現在時刻の実効目標上限から目標の明るさ (%) を直接算出するフィードフォワード制御
     //    ・rawP80 <= target なら減光不要 (maxGain)
     //    ・rawP80 > target なら rawP80 * (desiredGain / 100) == target となる desiredGain へ 1 回で収束
@@ -1036,6 +1026,21 @@ AutoNdTickResult AutoNdController::Tick(
     if (rawP80 > target && rawP80 >= 1.0) {
         const double ratioPercent = (target / rawP80) * 100.0;
         desiredGain = std::clamp(static_cast<int>(std::lround(ratioPercent)), minGain, maxGain);
+    }
+
+    // 同じ画面を見続けている間はユーザーの手動調整値を維持し、
+    // 操作時より明るい画面へ切り替わったのに自動で明るく引き上げる動きも禁止する（暗画面切替または 15 分で解除）
+    if (manualAnchorActive_) {
+        constexpr ULONGLONG kManualAnchorTimeoutMs = 15ULL * 60ULL * 1000ULL;
+        if ((now - manualAnchorSetTick_) < kManualAnchorTimeoutMs) {
+            if (std::fabs(rawP80 - manualAnchorRawP80_) < 12.0) {
+                return result;
+            }
+            if (rawP80 > manualAnchorRawP80_ + 12.0 && desiredGain > currentEffectiveGain) {
+                return result;
+            }
+        }
+        manualAnchorActive_ = false;
     }
 
     const int diff = std::abs(desiredGain - currentEffectiveGain);

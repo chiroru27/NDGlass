@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(NDGlass VERSION 1.1.0 LANGUAGES CXX)
+project(NDGlass VERSION 1.1.1 LANGUAGES CXX)
 
 # C++17 を使用
 set(CMAKE_CXX_STANDARD 17)

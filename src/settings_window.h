@@ -224,6 +224,7 @@ private:
     HWND chkAutoNdEnabled_ = nullptr;
     HWND chkAutoNdLearn_ = nullptr;
     HWND chkAutoNdLearnTime_ = nullptr;
+    HWND chkAutoNdSlowBrighten_ = nullptr;
     HWND chkAutoNdSched_ = nullptr;
     HWND cmbAutoNdStart_ = nullptr;
     HWND lblAutoNdTilde_ = nullptr;

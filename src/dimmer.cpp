@@ -161,7 +161,7 @@ bool Dimmer::SetLimits(int minGainPercent, int maxGainPercent, bool clampCurrent
     return TransitionToPercent(GetEffectiveGainPercent(), true);
 }
 
-bool Dimmer::SetGainPercent(int percent, bool animate, double durationOverrideMs) {
+bool Dimmer::SetGainPercent(int percent, bool animate, double durationOverrideMs, bool useEaseInOut) {
     const int clamped = std::clamp(percent, minGainPercent_, maxGainPercent_);
     gainPercent_ = clamped;
     enabled_ = true;
@@ -171,7 +171,7 @@ bool Dimmer::SetGainPercent(int percent, bool animate, double durationOverrideMs
         lastNonFullGainPercent_ = gainPercent_;
     }
 
-    return TransitionToPercent(gainPercent_, animate, durationOverrideMs);
+    return TransitionToPercent(gainPercent_, animate, durationOverrideMs, useEaseInOut);
 }
 
 bool Dimmer::PreviewPercent(int percent) {
@@ -182,13 +182,24 @@ bool Dimmer::PreviewPercent(int percent) {
     return ApplyMatrixForGain(gain, false);
 }
 
+int Dimmer::GetWheelBaseGainPercent() const {
+    if (animating_ && animDurationMs_ >= 1000.0) {
+        return std::clamp(
+            static_cast<int>(std::lround(currentAppliedGain_ * 100.0f)),
+            kHardMinGainPercent,
+            kHardMaxGainPercent
+        );
+    }
+    return GetEffectiveGainPercent();
+}
+
 bool Dimmer::AdjustBySteps(int steps, int stepPercent) {
     if (steps == 0) {
         return true;
     }
 
     const int safeStep = std::clamp(stepPercent, 1, 25);
-    const int basePercent = GetEffectiveGainPercent();
+    const int basePercent = GetWheelBaseGainPercent();
 
     // 一時 OFF（100% 表示中）に上スクロールしても何も変えず 100% を維持
     if (!enabled_ && steps > 0 && basePercent >= maxGainPercent_) {
@@ -257,7 +268,7 @@ bool Dimmer::Reapply() {
     return TransitionToPercent(GetEffectiveGainPercent(), false);
 }
 
-bool Dimmer::TransitionToPercent(int percent, bool animate, double durationOverrideMs) {
+bool Dimmer::TransitionToPercent(int percent, bool animate, double durationOverrideMs, bool useEaseInOut) {
     if (!initialized_) {
         return false;
     }
@@ -268,6 +279,7 @@ bool Dimmer::TransitionToPercent(int percent, bool animate, double durationOverr
     // 即時適用（アニメーション OFF、緊急解除、差分微小時）
     if (!animate || !smoothTransition_ || std::fabs(targetGain - currentAppliedGain_) < 0.0005f) {
         animating_ = false;
+        animUseEaseInOut_ = false;
         animStartGain_ = targetGain;
         animTargetGain_ = targetGain;
         return ApplyMatrixForGain(targetGain, false);
@@ -277,9 +289,10 @@ bool Dimmer::TransitionToPercent(int percent, bool animate, double durationOverr
     animStartGain_ = currentAppliedGain_;
     animTargetGain_ = targetGain;
     animStartTimeMs_ = NowMs();
+    animUseEaseInOut_ = useEaseInOut;
 
     if (durationOverrideMs > 0.0) {
-        animDurationMs_ = std::clamp(durationOverrideMs, 80.0, 1500.0);
+        animDurationMs_ = std::clamp(durationOverrideMs, 80.0, 15000.0);
     } else {
         // 変化量に応じた自然な所要時間（5% 変化で約 140ms、大きなトグルで約 200ms）
         const double diff = static_cast<double>(std::fabs(animTargetGain_ - animStartGain_));
@@ -310,13 +323,27 @@ bool Dimmer::TickAnimation() {
         return false;
     }
 
-    // Ease-Out Cubic: 回し始めはスッと反応し、目標値へ滑らかに収束する
-    const double inv = 1.0 - t;
-    const double eased = 1.0 - (inv * inv * inv);
+    double eased = 0.0;
+    if (animUseEaseInOut_) {
+        // Ease-In-Out Cubic: 出だしも終わりもゆっくりな S 字カーブ（オート ND のじんわり増光用）
+        if (t < 0.5) {
+            eased = 4.0 * t * t * t;
+        } else {
+            const double u = -2.0 * t + 2.0;
+            eased = 1.0 - (u * u * u) * 0.5;
+        }
+    } else {
+        // Ease-Out Cubic: 回し始めはスッと反応し、目標値へ滑らかに収束する
+        const double inv = 1.0 - t;
+        eased = 1.0 - (inv * inv * inv);
+    }
     const float nextGain = animStartGain_ + static_cast<float>((animTargetGain_ - animStartGain_) * eased);
 
-    // 100% へ戻る途中でも完了まではソフトウェアカーソルを維持する
-    ApplyMatrixForGain(nextGain, true);
+    // 長時間 S 字補間の始端・終端など変化量が極小 (0.04% 未満) のフレームは API 呼び出しを省く
+    if (std::fabs(nextGain - currentAppliedGain_) >= 0.0004f) {
+        // 100% へ戻る途中でも完了まではソフトウェアカーソルを維持する
+        ApplyMatrixForGain(nextGain, true);
+    }
     return true;
 }
 
