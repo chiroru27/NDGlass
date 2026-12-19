@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(NDGlass VERSION 1.1.2 LANGUAGES CXX)
+project(NDGlass VERSION 1.2.0 LANGUAGES CXX)
 
 # C++17 を使用
 set(CMAKE_CXX_STANDARD 17)
@@ -28,7 +28,11 @@ add_executable(NDGlass WIN32
     src/hook.cpp
     src/touchpad_watcher.cpp
     src/update_checker.cpp
-    src/settings_window.cpp
+    src/settings/settings_window.cpp
+    src/settings/settings_confirm_dialog.cpp
+    src/settings/settings_tab_auto_nd.cpp
+    src/settings/settings_tab_timeline.cpp
+    src/settings/settings_tab_app_rules.cpp
     src/NDGlass.rc
     src/NDGlass.manifest
 )

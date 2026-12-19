@@ -13,6 +13,18 @@
 
 namespace ndglass {
 
+namespace {
+
+// 長いアプリ別ルール表示名をトレイメニュー・ツールチップ向けに簡潔に省略する
+std::wstring TruncateRuleLabel(const std::wstring& label, size_t maxChars = 24) {
+    if (label.size() <= maxChars) {
+        return label;
+    }
+    return label.substr(0, maxChars - 1) + L"\u2026";
+}
+
+} // namespace
+
 TrayIcon::~TrayIcon() {
     Destroy();
 }
@@ -24,7 +36,8 @@ bool TrayIcon::Create(
     int storedPercent,
     bool autoNdActive,
     bool fullscreenBypassed,
-    float displayPercentOverride
+    float displayPercentOverride,
+    const std::wstring& activeAppRule
 ) {
     hwnd_ = hwnd;
     lastEffectivePercent_ = effectivePercent;
@@ -32,6 +45,7 @@ bool TrayIcon::Create(
     lastStoredPercent_ = storedPercent;
     lastAutoNdActive_ = autoNdActive;
     lastFullscreenBypassed_ = fullscreenBypassed;
+    lastActiveAppRule_ = activeAppRule;
 
     const float initialIconPercent = (displayPercentOverride >= 0.0f)
         ? displayPercentOverride
@@ -49,7 +63,7 @@ bool TrayIcon::Create(
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_APP_TRAY_CALLBACK;
     nid.hIcon = newIcon;
-    BuildTooltipText(nid.szTip, ARRAYSIZE(nid.szTip), effectivePercent, enabled, storedPercent, autoNdActive, fullscreenBypassed);
+    BuildTooltipText(nid.szTip, ARRAYSIZE(nid.szTip), effectivePercent, enabled, storedPercent, autoNdActive, fullscreenBypassed, activeAppRule);
 
     if (!Shell_NotifyIconW(NIM_ADD, &nid)) {
         if (newIcon != nullptr) {
@@ -98,7 +112,9 @@ bool TrayIcon::Recreate() {
         lastEnabled_,
         lastStoredPercent_,
         lastAutoNdActive_,
-        lastFullscreenBypassed_
+        lastFullscreenBypassed_,
+        -1.0f,
+        lastActiveAppRule_
     );
 }
 
@@ -108,7 +124,8 @@ void TrayIcon::UpdateVisual(
     int storedPercent,
     bool autoNdActive,
     bool fullscreenBypassed,
-    float displayPercentOverride
+    float displayPercentOverride,
+    const std::wstring& activeAppRule
 ) {
     const float targetIconPercent = (displayPercentOverride >= 0.0f)
         ? displayPercentOverride
@@ -119,7 +136,8 @@ void TrayIcon::UpdateVisual(
         (enabled != lastEnabled_) ||
         (storedPercent != lastStoredPercent_) ||
         (autoNdActive != lastAutoNdActive_) ||
-        (fullscreenBypassed != lastFullscreenBypassed_);
+        (fullscreenBypassed != lastFullscreenBypassed_) ||
+        (activeAppRule != lastActiveAppRule_);
     const bool darkTaskbar = (style_ == TrayIconStyle::System) ? IsSystemTaskbarDarkMode() : lastRenderedDarkTaskbar_;
     const bool themeChanged = (style_ == TrayIconStyle::System) && (darkTaskbar != lastRenderedDarkTaskbar_);
     const bool iconChanged =
@@ -133,6 +151,7 @@ void TrayIcon::UpdateVisual(
     lastStoredPercent_ = storedPercent;
     lastAutoNdActive_ = autoNdActive;
     lastFullscreenBypassed_ = fullscreenBypassed;
+    lastActiveAppRule_ = activeAppRule;
 
     if (!added_ || hwnd_ == nullptr || (!tipChanged && !iconChanged)) {
         return;
@@ -147,7 +166,7 @@ void TrayIcon::UpdateVisual(
     nid.uFlags = (tipChanged ? NIF_TIP : 0) | (newIcon != nullptr ? NIF_ICON : 0);
     nid.hIcon = newIcon;
     if (tipChanged) {
-        BuildTooltipText(nid.szTip, ARRAYSIZE(nid.szTip), effectivePercent, enabled, storedPercent, autoNdActive, fullscreenBypassed);
+        BuildTooltipText(nid.szTip, ARRAYSIZE(nid.szTip), effectivePercent, enabled, storedPercent, autoNdActive, fullscreenBypassed, activeAppRule);
     }
 
     if (nid.uFlags == 0) {
@@ -271,7 +290,8 @@ void TrayIcon::ShowContextMenu(
     bool autoNdEnabled,
     bool autoNdActive,
     bool autoStartEnabled,
-    bool /*shiftHeld*/
+    bool /*shiftHeld*/,
+    const std::wstring& activeAppRule
 ) {
     if (menuOpen_) {
         return;
@@ -287,6 +307,9 @@ void TrayIcon::ShowContextMenu(
         std::swprintf(statusText, ARRAYSIZE(statusText), L"状態: 一時OFF（記憶: %d%%）", storedPercent);
     } else if (fullscreenBypassed) {
         std::swprintf(statusText, ARRAYSIZE(statusText), L"状態: 一時解除中（フルスクリーン）");
+    } else if (!activeAppRule.empty()) {
+        const std::wstring shortRule = TruncateRuleLabel(activeAppRule);
+        std::swprintf(statusText, ARRAYSIZE(statusText), L"明るさ: %d%%（ルール: %ls）", effectivePercent, shortRule.c_str());
     } else if (effectivePercent >= 100) {
         std::swprintf(statusText, ARRAYSIZE(statusText), L"明るさ: 100%%（減光なし）");
     } else {
@@ -569,13 +592,17 @@ void TrayIcon::BuildTooltipText(
     bool enabled,
     int storedPercent,
     bool autoNdActive,
-    bool fullscreenBypassed
+    bool fullscreenBypassed,
+    const std::wstring& activeAppRule
 ) const {
     const wchar_t* autoSuffix = autoNdActive ? L" [オートND]" : L"";
     if (!enabled) {
         std::swprintf(buffer, bufferCount, L"NDGlass: 一時OFF（記憶: %d%%）", storedPercent);
     } else if (fullscreenBypassed) {
         std::swprintf(buffer, bufferCount, L"NDGlass: 100%%（フルスクリーン一時解除中）");
+    } else if (!activeAppRule.empty()) {
+        const std::wstring shortRule = TruncateRuleLabel(activeAppRule);
+        std::swprintf(buffer, bufferCount, L"NDGlass: %d%%（ルール: %ls）", effectivePercent, shortRule.c_str());
     } else if (effectivePercent >= 100) {
         std::swprintf(buffer, bufferCount, L"NDGlass: 100%%（減光なし）%s", autoSuffix);
     } else {

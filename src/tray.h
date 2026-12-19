@@ -37,7 +37,8 @@ public:
         int storedPercent,
         bool autoNdActive = false,
         bool fullscreenBypassed = false,
-        float displayPercentOverride = -1.0f
+        float displayPercentOverride = -1.0f,
+        const std::wstring& activeAppRule = {}
     );
 
     // タスクトレイからアイコンを削除し、リソースを解放する
@@ -53,7 +54,8 @@ public:
         int storedPercent,
         bool autoNdActive = false,
         bool fullscreenBypassed = false,
-        float displayPercentOverride = -1.0f
+        float displayPercentOverride = -1.0f,
+        const std::wstring& activeAppRule = {}
     );
 
     // アニメーション中の円弧ゲージ専用軽量更新（約 35fps 上限・NIF_ICON のみ送信）
@@ -75,7 +77,8 @@ public:
         bool autoNdEnabled,
         bool autoNdActive,
         bool autoStartEnabled,
-        bool shiftHeld
+        bool shiftHeld,
+        const std::wstring& activeAppRule = {}
     );
 
 private:
@@ -88,7 +91,8 @@ private:
         bool enabled,
         int storedPercent,
         bool autoNdActive,
-        bool fullscreenBypassed
+        bool fullscreenBypassed,
+        const std::wstring& activeAppRule
     ) const;
 
     HWND hwnd_ = nullptr;
@@ -102,6 +106,7 @@ private:
     int lastStoredPercent_ = 70;
     bool lastAutoNdActive_ = false;
     bool lastFullscreenBypassed_ = false;
+    std::wstring lastActiveAppRule_;
     float lastRenderedPercent_ = 100.0f;
     bool lastRenderedEnabled_ = true;
     TrayIconStyle style_ = TrayIconStyle::Original;

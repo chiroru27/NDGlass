@@ -135,6 +135,7 @@ bool Dimmer::ApplyState(
     lastNonFullGainPercent_ = std::clamp(lastNonFullGainPercent, minGainPercent_, maxToggle);
     enabled_ = enabled;
     temporaryBypass_ = false;
+    appRuleOverridePercent_ = -1;
 
     if (gainPercent_ < kHardMaxGainPercent) {
         lastNonFullGainPercent_ = gainPercent_;
@@ -157,6 +158,9 @@ bool Dimmer::SetLimits(int minGainPercent, int maxGainPercent, bool clampCurrent
             lastNonFullGainPercent_ = gainPercent_;
         }
     }
+    if (appRuleOverridePercent_ >= 0) {
+        appRuleOverridePercent_ = std::clamp(appRuleOverridePercent_, minGainPercent_, kHardMaxGainPercent);
+    }
 
     return TransitionToPercent(GetEffectiveGainPercent(), true);
 }
@@ -166,6 +170,7 @@ bool Dimmer::SetGainPercent(int percent, bool animate, double durationOverrideMs
     gainPercent_ = clamped;
     enabled_ = true;
     temporaryBypass_ = false;
+    appRuleOverridePercent_ = -1;
 
     if (gainPercent_ < kHardMaxGainPercent) {
         lastNonFullGainPercent_ = gainPercent_;
@@ -217,9 +222,10 @@ bool Dimmer::AdjustBySteps(int steps, int stepPercent) {
 }
 
 bool Dimmer::ToggleEnabled() {
-    if (temporaryBypass_) {
-        // フルスクリーン一時解除中に手動トグルされた場合は、一時解除を終えて元の暗さへ戻す
+    if (temporaryBypass_ || appRuleOverridePercent_ >= 0) {
+        // 一時解除・アプリ別ルール適用中に手動トグルされた場合は、上書きを終えて元の暗さへ戻す
         temporaryBypass_ = false;
+        appRuleOverridePercent_ = -1;
         enabled_ = true;
         if (gainPercent_ >= kHardMaxGainPercent) {
             const int maxToggle = ComputeMaxToggleGainPercent(minGainPercent_, maxGainPercent_);
@@ -250,6 +256,23 @@ bool Dimmer::SetTemporaryBypass(bool bypass, double durationMs) {
     return TransitionToPercent(GetEffectiveGainPercent(), true, durationMs);
 }
 
+bool Dimmer::SetAppRuleOverride(int percent, double durationMs) {
+    const int safePercent = std::clamp(percent, minGainPercent_, kHardMaxGainPercent);
+    if (appRuleOverridePercent_ == safePercent) {
+        return true;
+    }
+    appRuleOverridePercent_ = safePercent;
+    return TransitionToPercent(GetEffectiveGainPercent(), true, durationMs);
+}
+
+bool Dimmer::ClearAppRuleOverride(double durationMs) {
+    if (appRuleOverridePercent_ < 0) {
+        return true;
+    }
+    appRuleOverridePercent_ = -1;
+    return TransitionToPercent(GetEffectiveGainPercent(), true, durationMs);
+}
+
 bool Dimmer::Reset(bool animate) {
     if (gainPercent_ < kHardMaxGainPercent) {
         lastNonFullGainPercent_ = gainPercent_;
@@ -258,6 +281,7 @@ bool Dimmer::Reset(bool animate) {
     gainPercent_ = kHardMaxGainPercent;
     enabled_ = true;
     temporaryBypass_ = false;
+    appRuleOverridePercent_ = -1;
     return TransitionToPercent(kHardMaxGainPercent, animate);
 }
 

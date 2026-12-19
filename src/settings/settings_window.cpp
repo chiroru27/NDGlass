@@ -1,4 +1,5 @@
-#include "settings_window.h"
+#include "../settings_window.h"
+#include "settings_internal.h"
 
 #include <windows.h>
 #include <objidl.h>
@@ -12,73 +13,15 @@
 #include <cmath>
 #include <cstdio>
 
-#include "config.h"
-#include "dimmer.h"
-#include "resource_ids.h"
+#include "../config.h"
+#include "../dimmer.h"
+#include "../resource_ids.h"
 
 namespace ndglass {
 
+using namespace settings_internal;
+
 namespace {
-
-constexpr wchar_t kSettingsWindowClass[] = L"NDGlassSettingsWindow_v3";
-constexpr wchar_t kSidebarClass[] = L"NDGlassSettingsSidebar_v2";
-constexpr wchar_t kPaneFadeOverlayClass[] = L"NDGlassPaneFadeOverlay_v1";
-constexpr wchar_t kRangeSliderClass[] = L"NDGlassDualRangeSlider_v3";
-constexpr wchar_t kAutoNdSliderClass[] = L"NDGlassAutoNdLiveSlider_v1";
-constexpr wchar_t kConfirmWindowClass[] = L"NDGlassMinConfirmWindow_v3";
-
-constexpr UINT WM_APP_START_MIN_CONFIRM = WM_APP + 50;
-constexpr UINT WM_APP_CONFIRM_FORCE_CANCEL = WM_APP + 51;
-constexpr UINT WM_APP_UPDATE_CHECK_DONE = WM_APP + 52;
-constexpr UINT WM_APP_DOWNLOAD_PROGRESS = WM_APP + 53;
-constexpr UINT WM_APP_DOWNLOAD_DONE = WM_APP + 54;
-constexpr UINT WM_APP_PANE_FINISH_TRANSITION = WM_APP + 55;
-
-constexpr int kTabGeneral = 0;
-constexpr int kTabAutoNd = 1;
-constexpr int kTabAbout = 2;
-
-// UClock と完全同一のカード角丸・枠線定数
-constexpr int kContentCardRadiusPx = 4;
-constexpr COLORREF kContentCardBorderColor = RGB(224, 224, 224);
-
-// コントロール ID
-constexpr int kIdSliderStep = 2003;
-constexpr int kIdChkSmooth = 2004;
-constexpr int kIdChkAutoStart = 2005;
-constexpr int kIdChkFullscreenBypass = 2006;
-constexpr int kIdCmbTrayStyle = 2007;
-constexpr int kIdBtnResetDefaults = 2010;
-constexpr int kIdBtnClose = 2011;
-constexpr int kIdLblCopyright = 2012;
-
-// タブ 1: オート ND
-constexpr int kIdChkAutoNdEnabled = 2030;
-constexpr int kIdChkAutoNdLearn = 2031;
-constexpr int kIdChkAutoNdLearnTime = 2039;
-constexpr int kIdChkAutoNdSlowBrighten = 2040;
-constexpr int kIdChkAutoNdSched = 2032;
-constexpr int kIdCmbAutoNdStart = 2033;
-constexpr int kIdCmbAutoNdEnd = 2034;
-constexpr int kIdBtnAutoNdLearnNow = 2037;
-constexpr int kIdBtnAutoNdResetLearn = 2038;
-constexpr UINT_PTR kAutoNdLiveTimerId = 20;
-constexpr UINT kAutoNdLiveTimerMs = 500;
-
-constexpr int kIdAboutIconBox = 2018;
-constexpr int kIdAboutVersionLabel = 2019;
-constexpr int kIdAboutDescLabel = 2020;
-constexpr int kIdLinkGitHub = 2021;
-constexpr int kIdBtnCheckUpdate = 2022;
-constexpr int kIdBtnDownloadUpdate = 2023;
-constexpr int kIdBtnOpenReleases = 2024;
-constexpr int kIdAboutStatusText = 2025;
-constexpr int kIdBtnOpenIni = 2026;
-
-constexpr int kIdConfirmSave = 2101;
-constexpr int kIdConfirmRevert = 2102;
-constexpr UINT_PTR kConfirmTimerId = 1;
-constexpr int kConfirmCountdownSeconds = 5;
 
 double NowMs() {
     static const double kFreqInvMs = []() {
@@ -95,38 +38,6 @@ double NowMs() {
     return static_cast<double>(GetTickCount64());
 }
 
-int ClampInt(int v, int lo, int hi) {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
-}
-
-int ScaleByDpi(int logicalPx, UINT dpi) {
-    return MulDiv(logicalPx, static_cast<int>(dpi), 96);
-}
-
-// UClock とまったく同じシステムフォント生成 (SPI_GETNONCLIENTMETRICS)
-HFONT CreateUClockStyleFont(UINT dpi, int num, int denom, int weightOverride, bool underline) {
-    NONCLIENTMETRICSW ncm{};
-    ncm.cbSize = sizeof(ncm);
-    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0) != FALSE) {
-        LOGFONTW lf = ncm.lfMessageFont;
-        lf.lfHeight = -MulDiv(num, static_cast<int>(dpi), denom);
-        if (weightOverride > 0) {
-            lf.lfWeight = weightOverride;
-        }
-        lf.lfUnderline = underline ? TRUE : FALSE;
-        return CreateFontIndirectW(&lf);
-    }
-    return CreateFontW(
-        -MulDiv(num, static_cast<int>(dpi), denom),
-        0, 0, 0, (weightOverride > 0) ? weightOverride : FW_NORMAL, FALSE, underline ? TRUE : FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-        L"Yu Gothic UI"
-    );
-}
-
 const wchar_t* ResolveFluentIconFontName() {
     static const wchar_t* cached = []() -> const wchar_t* {
         Gdiplus::FontFamily fluent(L"Segoe Fluent Icons");
@@ -136,21 +47,6 @@ const wchar_t* ResolveFluentIconFontName() {
         return L"Segoe MDL2 Assets";
     }();
     return cached;
-}
-
-void AddRoundedRectPath(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float radius) {
-    const float maxR = (std::min)(w, h) * 0.5f;
-    const float r = std::clamp(radius, 0.0f, maxR);
-    if (r <= 0.0f) {
-        path.AddRectangle(Gdiplus::RectF(x, y, w, h));
-        return;
-    }
-    const float d = r * 2.0f;
-    path.AddArc(x, y, d, d, 180.0f, 90.0f);
-    path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
-    path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
-    path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
-    path.CloseFigure();
 }
 
 // UClock と完全同一の右ペイン角丸カード描画（背景塗り＋1px アンチエイリアス枠線）
@@ -247,470 +143,6 @@ std::wstring FormatBytesSimple(uint64_t bytes) {
     return buf;
 }
 
-// ============================================================================
-// 下限変更時の 5 秒カウントダウン安全確認ダイアログ
-// ・初期フォーカスは「元に戻す」に固定
-// ・Tab / 矢印キーによるフォーカス移動を完全禁止
-// ・Enter / Space / Esc はすべて「元に戻す（キャンセル）」扱い
-// ・「保存する」はマウスによる直接クリックでのみ確定可能
-// ============================================================================
-
-struct ConfirmDialogState {
-    HWND dialogHwnd = nullptr;
-    HWND saveBtn = nullptr;
-    HWND revertBtn = nullptr;
-    HWND messageLbl = nullptr;
-    HWND noteLbl = nullptr;
-    HFONT uiFont = nullptr;
-    HFONT smallFont = nullptr;
-    HBRUSH bgBrush = nullptr;
-    COLORREF bgColor = RGB(250, 250, 250);
-    UINT dpi = 96;
-
-    int newMinPercent = 20;
-    int oldMinPercent = 20;
-    int remainingSeconds = kConfirmCountdownSeconds;
-
-    bool saveMouseDownInside = false;
-    bool confirmedByMouse = false;
-    bool cancelledByEmergency = false;
-    bool done = false;
-};
-
-void UpdateConfirmTexts(ConfirmDialogState* st) {
-    if (st == nullptr) {
-        return;
-    }
-
-    wchar_t msg[512] = {};
-    std::swprintf(
-        msg,
-        ARRAYSIZE(msg),
-        L"下限値が %d%%（最大 %d%% 減光）に変更されました。\n"
-        L"現在この明るさでプレビュー中です。画面が見えますか？\n\n"
-        L"この設定を保存しますか？\n"
-        L"残り %d 秒で元の下限値（%d%%）へ自動的に戻ります。",
-        st->newMinPercent,
-        100 - st->newMinPercent,
-        st->remainingSeconds,
-        st->oldMinPercent
-    );
-    SetWindowTextW(st->messageLbl, msg);
-
-    wchar_t revertText[64] = {};
-    std::swprintf(revertText, ARRAYSIZE(revertText), L"元に戻す (%d)", st->remainingSeconds);
-    SetWindowTextW(st->revertBtn, revertText);
-}
-
-LRESULT CALLBACK SaveButtonSubclassProc(
-    HWND hwnd,
-    UINT msg,
-    WPARAM wParam,
-    LPARAM lParam,
-    UINT_PTR uIdSubclass,
-    DWORD_PTR dwRefData
-) {
-    auto* st = reinterpret_cast<ConfirmDialogState*>(dwRefData);
-
-    switch (msg) {
-        case WM_SETFOCUS:
-            if (st != nullptr && st->revertBtn != nullptr) {
-                SetFocus(st->revertBtn);
-            }
-            return 0;
-
-        case WM_GETDLGCODE:
-            return 0;
-
-        case WM_KEYDOWN:
-        case WM_KEYUP:
-        case WM_SYSKEYDOWN:
-        case WM_SYSKEYUP:
-        case WM_CHAR:
-        case BM_CLICK:
-            return 0;
-
-        case WM_LBUTTONDOWN:
-            if (st != nullptr) {
-                st->saveMouseDownInside = true;
-            }
-            SetCapture(hwnd);
-            SendMessageW(hwnd, BM_SETSTATE, TRUE, 0);
-            return 0;
-
-        case WM_MOUSEMOVE:
-            if (st != nullptr && st->saveMouseDownInside) {
-                RECT rc = {};
-                GetClientRect(hwnd, &rc);
-                POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
-                SendMessageW(hwnd, BM_SETSTATE, PtInRect(&rc, pt) ? TRUE : FALSE, 0);
-            }
-            return 0;
-
-        case WM_LBUTTONUP:
-            if (st != nullptr && st->saveMouseDownInside) {
-                st->saveMouseDownInside = false;
-                if (GetCapture() == hwnd) {
-                    ReleaseCapture();
-                }
-                SendMessageW(hwnd, BM_SETSTATE, FALSE, 0);
-
-                RECT rc = {};
-                GetClientRect(hwnd, &rc);
-                POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
-                if (PtInRect(&rc, pt)) {
-                    st->confirmedByMouse = true;
-                    st->done = true;
-                    DestroyWindow(st->dialogHwnd);
-                }
-            }
-            return 0;
-
-        case WM_CAPTURECHANGED:
-            if (st != nullptr) {
-                st->saveMouseDownInside = false;
-            }
-            SendMessageW(hwnd, BM_SETSTATE, FALSE, 0);
-            return 0;
-
-        case WM_NCDESTROY:
-            RemoveWindowSubclass(hwnd, SaveButtonSubclassProc, uIdSubclass);
-            break;
-
-        default:
-            break;
-    }
-
-    return DefSubclassProc(hwnd, msg, wParam, lParam);
-}
-
-LRESULT CALLBACK RevertButtonSubclassProc(
-    HWND hwnd,
-    UINT msg,
-    WPARAM wParam,
-    LPARAM lParam,
-    UINT_PTR uIdSubclass,
-    DWORD_PTR dwRefData
-) {
-    auto* st = reinterpret_cast<ConfirmDialogState*>(dwRefData);
-
-    switch (msg) {
-        case WM_KEYDOWN:
-        case WM_SYSKEYDOWN:
-            switch (wParam) {
-                case VK_TAB:
-                case VK_LEFT:
-                case VK_RIGHT:
-                case VK_UP:
-                case VK_DOWN:
-                    return 0;
-
-                case VK_RETURN:
-                case VK_SPACE:
-                case VK_ESCAPE:
-                    if (st != nullptr && !st->done) {
-                        st->confirmedByMouse = false;
-                        st->done = true;
-                        DestroyWindow(st->dialogHwnd);
-                    }
-                    return 0;
-
-                default:
-                    break;
-            }
-            break;
-
-        case WM_NCDESTROY:
-            RemoveWindowSubclass(hwnd, RevertButtonSubclassProc, uIdSubclass);
-            break;
-
-        default:
-            break;
-    }
-
-    return DefSubclassProc(hwnd, msg, wParam, lParam);
-}
-
-LRESULT CALLBACK ConfirmDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    auto* st = reinterpret_cast<ConfirmDialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-
-    switch (msg) {
-        case WM_NCCREATE: {
-            const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-            return DefWindowProcW(hwnd, msg, wParam, lParam);
-        }
-
-        case WM_CREATE: {
-            if (st == nullptr) {
-                return -1;
-            }
-            st->dialogHwnd = hwnd;
-
-            st->uiFont = CreateUClockStyleFont(st->dpi, 21, 144, 0, false);
-            st->smallFont = CreateUClockStyleFont(st->dpi, 9, 72, 0, false);
-            st->bgBrush = CreateSolidBrush(st->bgColor);
-
-            const auto s = [st](int px) { return ScaleByDpi(px, st->dpi); };
-
-            st->messageLbl = CreateWindowExW(
-                0, L"STATIC", L"",
-                WS_CHILD | WS_VISIBLE | SS_LEFT,
-                s(20), s(18), s(386), s(112),
-                hwnd, nullptr, GetModuleHandleW(nullptr), nullptr
-            );
-            SendMessageW(st->messageLbl, WM_SETFONT, reinterpret_cast<WPARAM>(st->uiFont), TRUE);
-
-            st->noteLbl = CreateWindowExW(
-                0, L"STATIC",
-                L"※誤操作防止のため、キーボード操作では保存できません。\n"
-                L"　保存するには「保存する」をマウスでクリックしてください。",
-                WS_CHILD | WS_VISIBLE | SS_LEFT,
-                s(20), s(134), s(386), s(38),
-                hwnd, nullptr, GetModuleHandleW(nullptr), nullptr
-            );
-            SendMessageW(st->noteLbl, WM_SETFONT, reinterpret_cast<WPARAM>(st->smallFont), TRUE);
-
-            st->saveBtn = CreateWindowExW(
-                0, L"BUTTON", L"保存する",
-                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                s(188), s(186), s(102), s(32),
-                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdConfirmSave)),
-                GetModuleHandleW(nullptr), nullptr
-            );
-            SendMessageW(st->saveBtn, WM_SETFONT, reinterpret_cast<WPARAM>(st->uiFont), TRUE);
-
-            st->revertBtn = CreateWindowExW(
-                0, L"BUTTON", L"元に戻す (5)",
-                WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
-                s(298), s(186), s(108), s(32),
-                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdConfirmRevert)),
-                GetModuleHandleW(nullptr), nullptr
-            );
-            SendMessageW(st->revertBtn, WM_SETFONT, reinterpret_cast<WPARAM>(st->uiFont), TRUE);
-
-            SetWindowSubclass(st->saveBtn, SaveButtonSubclassProc, 1, reinterpret_cast<DWORD_PTR>(st));
-            SetWindowSubclass(st->revertBtn, RevertButtonSubclassProc, 2, reinterpret_cast<DWORD_PTR>(st));
-
-            UpdateConfirmTexts(st);
-            SetTimer(hwnd, kConfirmTimerId, 1000, nullptr);
-            return 0;
-        }
-
-        case WM_ACTIVATE:
-            if (LOWORD(wParam) != WA_INACTIVE && st != nullptr && st->revertBtn != nullptr) {
-                SetFocus(st->revertBtn);
-            }
-            return 0;
-
-        case WM_CTLCOLORSTATIC: {
-            if (st != nullptr) {
-                HDC hdc = reinterpret_cast<HDC>(wParam);
-                HWND ctrl = reinterpret_cast<HWND>(lParam);
-                SetBkMode(hdc, OPAQUE);
-                SetBkColor(hdc, st->bgColor);
-                SetTextColor(hdc, (ctrl == st->noteLbl) ? RGB(96, 96, 96) : RGB(24, 24, 24));
-                return reinterpret_cast<INT_PTR>(st->bgBrush);
-            }
-            break;
-        }
-
-        case WM_ERASEBKGND: {
-            if (st != nullptr && st->bgBrush != nullptr) {
-                RECT rc = {};
-                GetClientRect(hwnd, &rc);
-                FillRect(reinterpret_cast<HDC>(wParam), &rc, st->bgBrush);
-                return 1;
-            }
-            break;
-        }
-
-        case WM_COMMAND: {
-            if (st == nullptr || st->done) {
-                return 0;
-            }
-            if (LOWORD(wParam) == kIdConfirmRevert) {
-                st->confirmedByMouse = false;
-                st->done = true;
-                DestroyWindow(hwnd);
-            }
-            return 0;
-        }
-
-        case WM_TIMER: {
-            if (wParam == kConfirmTimerId && st != nullptr && !st->done) {
-                st->remainingSeconds -= 1;
-                if (st->remainingSeconds <= 0) {
-                    st->confirmedByMouse = false;
-                    st->done = true;
-                    DestroyWindow(hwnd);
-                } else {
-                    UpdateConfirmTexts(st);
-                }
-            }
-            return 0;
-        }
-
-        case WM_APP_CONFIRM_FORCE_CANCEL: {
-            if (st != nullptr && !st->done) {
-                st->confirmedByMouse = false;
-                st->cancelledByEmergency = (wParam != 0);
-                st->done = true;
-                DestroyWindow(hwnd);
-            }
-            return 0;
-        }
-
-        case WM_CLOSE: {
-            if (st != nullptr && !st->done) {
-                st->confirmedByMouse = false;
-                st->done = true;
-            }
-            DestroyWindow(hwnd);
-            return 0;
-        }
-
-        case WM_DESTROY: {
-            KillTimer(hwnd, kConfirmTimerId);
-            if (st != nullptr) {
-                st->done = true;
-                if (st->uiFont != nullptr) { DeleteObject(st->uiFont); st->uiFont = nullptr; }
-                if (st->smallFont != nullptr) { DeleteObject(st->smallFont); st->smallFont = nullptr; }
-                if (st->bgBrush != nullptr) { DeleteObject(st->bgBrush); st->bgBrush = nullptr; }
-            }
-            return 0;
-        }
-
-        default:
-            break;
-    }
-
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
-}
-
-bool ShowMinGainConfirmDialog(
-    HINSTANCE hInstance,
-    HWND parentHwnd,
-    int newMinPercent,
-    int oldMinPercent,
-    UINT dpi,
-    HWND* outActiveDialogHwnd,
-    bool* outCancelledByEmergency
-) {
-    static bool classRegistered = false;
-    if (!classRegistered) {
-        WNDCLASSEXW wc = {};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = ConfirmDialogProc;
-        wc.hInstance = hInstance;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON));
-        wc.hIconSm = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON));
-        wc.lpszClassName = kConfirmWindowClass;
-        RegisterClassExW(&wc);
-        classRegistered = true;
-    }
-
-    ConfirmDialogState state;
-    state.dpi = dpi;
-    state.newMinPercent = newMinPercent;
-    state.oldMinPercent = oldMinPercent;
-
-    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    const DWORD exStyle = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
-
-    RECT rc = { 0, 0, ScaleByDpi(426, dpi), ScaleByDpi(234, dpi) };
-    AdjustWindowRectExForDpi(&rc, style, FALSE, exStyle, dpi);
-    const int winW = rc.right - rc.left;
-    const int winH = rc.bottom - rc.top;
-
-    int x = CW_USEDEFAULT;
-    int y = CW_USEDEFAULT;
-    RECT parentRc = {};
-    if (parentHwnd != nullptr && GetWindowRect(parentHwnd, &parentRc)) {
-        x = parentRc.left + ((parentRc.right - parentRc.left) - winW) / 2;
-        y = parentRc.top + ((parentRc.bottom - parentRc.top) - winH) / 2;
-    }
-
-    if (parentHwnd != nullptr) {
-        EnableWindow(parentHwnd, FALSE);
-    }
-
-    HWND dlg = CreateWindowExW(
-        exStyle,
-        kConfirmWindowClass,
-        L"下限値の変更確認 - NDGlass",
-        style,
-        x,
-        y,
-        winW,
-        winH,
-        parentHwnd,
-        nullptr,
-        hInstance,
-        &state
-    );
-
-    if (outActiveDialogHwnd != nullptr) {
-        *outActiveDialogHwnd = dlg;
-    }
-
-    if (dlg != nullptr) {
-        ShowWindow(dlg, SW_SHOW);
-        UpdateWindow(dlg);
-        SetForegroundWindow(dlg);
-        SetFocus(state.revertBtn);
-
-        MSG msg = {};
-        while (!state.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
-            if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
-                if (msg.hwnd == dlg || IsChild(dlg, msg.hwnd)) {
-                    switch (msg.wParam) {
-                        case VK_TAB:
-                        case VK_LEFT:
-                        case VK_RIGHT:
-                        case VK_UP:
-                        case VK_DOWN:
-                            continue;
-
-                        case VK_RETURN:
-                        case VK_SPACE:
-                        case VK_ESCAPE:
-                            state.confirmedByMouse = false;
-                            state.done = true;
-                            DestroyWindow(dlg);
-                            continue;
-
-                        default:
-                            break;
-                    }
-                }
-            }
-
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-
-        if (msg.message == WM_QUIT) {
-            PostQuitMessage(static_cast<int>(msg.wParam));
-        }
-    }
-
-    if (outActiveDialogHwnd != nullptr) {
-        *outActiveDialogHwnd = nullptr;
-    }
-    if (outCancelledByEmergency != nullptr) {
-        *outCancelledByEmergency = state.cancelledByEmergency;
-    }
-
-    if (parentHwnd != nullptr && IsWindow(parentHwnd)) {
-        EnableWindow(parentHwnd, TRUE);
-        SetForegroundWindow(parentHwnd);
-    }
-
-    return state.confirmedByMouse;
-}
-
 } // namespace
 
 // ============================================================================
@@ -756,6 +188,8 @@ void SettingsWindow::OpenOrActivate(
     bool fullscreenBypass,
     bool autoStartEnabled,
     TrayIconStyle trayIconStyle,
+    bool appRulesEnabled,
+    const std::vector<AppRule>& appRules,
     const AutoNdSettings& autoNdSettings,
     SettingsCallbacks callbacks
 ) {
@@ -777,11 +211,13 @@ void SettingsWindow::OpenOrActivate(
     currentFullscreenBypass_ = fullscreenBypass;
     currentAutoStart_ = autoStartEnabled;
     currentTrayStyle_ = trayIconStyle;
+    currentAppRulesEnabled_ = appRulesEnabled;
+    currentAppRules_ = appRules;
     currentAutoNd_ = autoNdSettings;
     callbacks_ = std::move(callbacks);
 
     if (hwnd_ != nullptr && IsWindow(hwnd_)) {
-        SyncValues(minGainPercent, maxGainPercent, stepPercent, smoothTransition, fullscreenBypass, autoStartEnabled, trayIconStyle, autoNdSettings);
+        SyncValues(minGainPercent, maxGainPercent, stepPercent, smoothTransition, fullscreenBypass, autoStartEnabled, trayIconStyle, appRulesEnabled, appRules, autoNdSettings);
         ShowWindow(hwnd_, SW_SHOWNORMAL);
         SetForegroundWindow(hwnd_);
         return;
@@ -840,6 +276,24 @@ void SettingsWindow::OpenOrActivate(
         awc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         awc.lpszClassName = kAutoNdSliderClass;
         RegisterClassExW(&awc);
+
+        WNDCLASSEXW twc = {};
+        twc.cbSize = sizeof(twc);
+        twc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+        twc.lpfnWndProc = TimelineChartProc;
+        twc.hInstance = hInstance_;
+        twc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        twc.lpszClassName = kTimelineChartClass;
+        RegisterClassExW(&twc);
+
+        WNDCLASSEXW lwc = {};
+        lwc.cbSize = sizeof(lwc);
+        lwc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+        lwc.lpfnWndProc = AppRuleListProc;
+        lwc.hInstance = hInstance_;
+        lwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        lwc.lpszClassName = kAppRuleListClass;
+        RegisterClassExW(&lwc);
 
         controlsInitialized = true;
     }
@@ -902,6 +356,8 @@ void SettingsWindow::SyncValues(
     bool fullscreenBypass,
     bool autoStartEnabled,
     TrayIconStyle trayIconStyle,
+    bool appRulesEnabled,
+    const std::vector<AppRule>& appRules,
     const AutoNdSettings& autoNdSettings
 ) {
     confirmedMin_ = minGainPercent;
@@ -914,12 +370,14 @@ void SettingsWindow::SyncValues(
     currentFullscreenBypass_ = fullscreenBypass;
     currentAutoStart_ = autoStartEnabled;
     currentTrayStyle_ = trayIconStyle;
+    currentAppRulesEnabled_ = appRulesEnabled;
+    currentAppRules_ = appRules;
 
     const int draggingTargetApl = currentAutoNd_.targetApl;
     const auto draggingTimeOffsets = currentAutoNd_.timeOffsets;
     currentAutoNd_ = autoNdSettings;
-    if (autoNdDragging_) {
-        // ドラッグ中はユーザー操作中のつまみ位置とオフセットを維持する
+    if (autoNdDragging_ || timelineDragSlot_ >= 0) {
+        // ドラッグ中はユーザー操作中のつまみ・ポイント位置を維持する
         currentAutoNd_.targetApl = draggingTargetApl;
         currentAutoNd_.timeOffsets = draggingTimeOffsets;
     }
@@ -934,8 +392,11 @@ void SettingsWindow::SyncValues(
     SendMessageW(chkFullscreenBypass_, BM_SETCHECK, currentFullscreenBypass_ ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(chkAutoStart_, BM_SETCHECK, currentAutoStart_ ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(cmbTrayStyle_, CB_SETCURSEL, static_cast<WPARAM>(ClampInt(static_cast<int>(currentTrayStyle_), 0, 3)), 0);
+    SendMessageW(chkAppRulesEnabled_, BM_SETCHECK, currentAppRulesEnabled_ ? BST_CHECKED : BST_UNCHECKED, 0);
+    RefreshAppRulesList();
     UpdateLabels();
     UpdateAutoNdUi();
+    UpdateTimelineUi();
     suppressControlEvents_ = false;
     if (rangeSlider_ != nullptr) {
         InvalidateRect(rangeSlider_, nullptr, FALSE);
@@ -972,10 +433,7 @@ int SettingsWindow::GetSidebarItemTopY(int tabIndex) const {
         const int navH = contentPaneRect_.bottom - contentPaneRect_.top;
         return navH - itemH - Scale(2);
     }
-    if (tabIndex == kTabAutoNd) {
-        return Scale(2) + itemH + Scale(4);
-    }
-    return Scale(2);
+    return Scale(2) + tabIndex * (itemH + Scale(4));
 }
 
 int SettingsWindow::HitTestSidebar(HWND /*sidebarHwnd*/, int y) const {
@@ -1126,7 +584,11 @@ bool SettingsWindow::CaptureRightPaneSnapshot() {
 
             const auto& tabCtrls = (activeTab_ == kTabGeneral)
                 ? generalControls_
-                : ((activeTab_ == kTabAutoNd) ? autoNdControls_ : aboutControls_);
+                : ((activeTab_ == kTabAutoNd)
+                    ? autoNdControls_
+                    : ((activeTab_ == kTabTimeline)
+                        ? timelineControls_
+                        : ((activeTab_ == kTabAppRules) ? appRuleControls_ : aboutControls_)));
             for (HWND ctrl : tabCtrls) {
                 if (ctrl == nullptr || !IsWindow(ctrl)) {
                     continue;
@@ -1166,6 +628,18 @@ bool SettingsWindow::CaptureRightPaneSnapshot() {
                     const int saved = SaveDC(snapDc);
                     SetViewportOrgEx(snapDc, localX, localY, nullptr);
                     PaintAutoNdSlider(ctrl, snapDc);
+                    RestoreDC(snapDc, saved);
+                } else if (ctrl == timelineChart_) {
+                    // 24 時間タイムライン EQ グラフを直接オフスクリーンへ描画
+                    const int saved = SaveDC(snapDc);
+                    SetViewportOrgEx(snapDc, localX, localY, nullptr);
+                    PaintTimelineChart(ctrl, snapDc);
+                    RestoreDC(snapDc, saved);
+                } else if (ctrl == listAppRules_) {
+                    // 自前 GDI+ アプリ別ルールリストを直接オフスクリーンへ描画
+                    const int saved = SaveDC(snapDc);
+                    SetViewportOrgEx(snapDc, localX, localY, nullptr);
+                    PaintAppRuleList(ctrl, snapDc);
                     RestoreDC(snapDc, saved);
                 } else if (ctrl == sliderStep_) {
                     // 標準トラックバーは WS_VISIBLE 切替＋WM_PRINT で画面漏れするためオフスクリーン直接描画
@@ -1401,9 +875,11 @@ void SettingsWindow::PaintSidebar(HWND sidebarHwnd, HDC hdc) {
             const wchar_t* glyph;
             const wchar_t* label;
         };
-        const NavSpec specs[3] = {
+        const NavSpec specs[5] = {
             { kTabGeneral, L"\uE713", L"全般" },
             { kTabAutoNd, L"\uE706", L"オート ND" },
+            { kTabTimeline, L"\uE9D2", L"タイムライン" },
+            { kTabAppRules, L"\uE71D", L"アプリ別ルール" },
             { kTabAbout, L"\uE946", L"NDGlass について" },
         };
 
@@ -1944,321 +1420,6 @@ LRESULT SettingsWindow::HandleRangeSliderMessage(HWND sliderHwnd, UINT msg, WPAR
     return DefWindowProcW(sliderHwnd, msg, wParam, lParam);
 }
 
-// ============================================================================
-// オート ND 統合ライブ画面光量バー ＋ 目標上限スライダー（スケール 0 〜 100、設定上限 10 〜 95）
-// ============================================================================
-
-float SettingsWindow::AutoNdAplToX(int width, double apl) const {
-    const float pad = static_cast<float>(Scale(16));
-    const float usable = (std::max)(1.0f, static_cast<float>(width) - pad * 2.0f);
-    const float ratio = static_cast<float>(std::clamp(apl / static_cast<double>(kAutoNdScaleMax), 0.0, 1.0));
-    return pad + usable * ratio;
-}
-
-int SettingsWindow::AutoNdXToApl(HWND sliderHwnd, int x) const {
-    RECT rc{};
-    GetClientRect(sliderHwnd, &rc);
-    const float pad = static_cast<float>(Scale(16));
-    const float usable = (std::max)(1.0f, static_cast<float>(rc.right - rc.left) - pad * 2.0f);
-    const float ratio = (static_cast<float>(x) - pad) / usable;
-    const int apl = static_cast<int>(std::lround(ratio * static_cast<float>(kAutoNdScaleMax)));
-    return ClampInt(apl, kMinAutoNdTargetApl, kMaxAutoNdTargetApl);
-}
-
-bool SettingsWindow::HitTestAutoNdThumb(HWND sliderHwnd, int x, int y) const {
-    RECT rc{};
-    GetClientRect(sliderHwnd, &rc);
-    const int width = rc.right - rc.left;
-    const float trackY = static_cast<float>(Scale(18));
-    const float thumbX = AutoNdAplToX(width, static_cast<double>(GetEffectiveAutoNdTargetApl(currentAutoNd_)));
-    const float dx = std::fabs(static_cast<float>(x) - thumbX);
-    const float dy = std::fabs(static_cast<float>(y) - trackY);
-    return (dx <= static_cast<float>(Scale(15)) && dy <= static_cast<float>(Scale(18)));
-}
-
-void SettingsWindow::PaintAutoNdSlider(HWND sliderHwnd, HDC hdc) {
-    RECT rc{};
-    GetClientRect(sliderHwnd, &rc);
-    const int w = rc.right - rc.left;
-    const int h = rc.bottom - rc.top;
-    if (w <= 0 || h <= 0) {
-        return;
-    }
-
-    HDC memDc = CreateCompatibleDC(hdc);
-    if (memDc == nullptr) {
-        return;
-    }
-    if (autoNdBackBmp_ == nullptr || autoNdBackW_ != w || autoNdBackH_ != h) {
-        if (autoNdBackBmp_ != nullptr) {
-            DeleteObject(autoNdBackBmp_);
-            autoNdBackBmp_ = nullptr;
-        }
-        autoNdBackBmp_ = CreateCompatibleBitmap(hdc, w, h);
-        autoNdBackW_ = w;
-        autoNdBackH_ = h;
-    }
-    if (autoNdBackBmp_ == nullptr) {
-        DeleteDC(memDc);
-        return;
-    }
-    HGDIOBJ oldBmp = SelectObject(memDc, autoNdBackBmp_);
-    {
-        Gdiplus::Graphics g(memDc);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
-
-        const Gdiplus::Color bgColor(255, GetRValue(pageBgColor_), GetGValue(pageBgColor_), GetBValue(pageBgColor_));
-        const Gdiplus::Color trackColor(255, 220, 224, 232);
-        const Gdiplus::Color liveNormalColor(255, 64, 186, 236);   // 快適範囲: NDGlass シアン
-        const Gdiplus::Color liveOverColor(255, 240, 152, 36);     // 上限超過: アンバー
-        const Gdiplus::Color accentColor(255, 0, 120, 212);
-        const Gdiplus::Color thumbFill(255, 255, 255, 255);
-        const Gdiplus::Color thumbBorder(255, 176, 184, 198);
-        const Gdiplus::Color tickColor(255, 148, 154, 166);
-        const Gdiplus::Color tickTextColor(255, 92, 98, 108);
-
-        g.Clear(bgColor);
-
-        const float trackY = static_cast<float>(Scale(18));
-        const float trackH = static_cast<float>((std::max)(8, Scale(9)));
-        const int effectiveTarget = GetEffectiveAutoNdTargetApl(currentAutoNd_);
-        const float x0 = AutoNdAplToX(w, 0.0);
-        const float xMax = AutoNdAplToX(w, static_cast<double>(kAutoNdScaleMax));
-        const float xTarget = AutoNdAplToX(w, static_cast<double>(effectiveTarget));
-
-        // 1. 背景トラック
-        {
-            Gdiplus::GraphicsPath trackPath;
-            AddRoundedRectPath(trackPath, x0, trackY - trackH * 0.5f, xMax - x0, trackH, trackH * 0.5f);
-            Gdiplus::SolidBrush trackBrush(trackColor);
-            g.FillPath(&trackBrush, &trackPath);
-        }
-
-        // 2. 現在の実効画面光量バー（減光後の明るさをリアルタイム表示）
-        if (liveAutoNdHasSample_ && liveAutoNdApl_ > 0.5) {
-            const float xLive = AutoNdAplToX(w, liveAutoNdApl_);
-            const float fillW = (std::max)(trackH, xLive - x0);
-            const bool overTarget = liveAutoNdApl_ > ComputeAutoNdOverThreshold(effectiveTarget);
-            Gdiplus::GraphicsPath livePath;
-            AddRoundedRectPath(livePath, x0, trackY - trackH * 0.5f, (std::min)(xMax - x0, fillW), trackH, trackH * 0.5f);
-            Gdiplus::SolidBrush liveBrush(overTarget ? liveOverColor : liveNormalColor);
-            g.FillPath(&liveBrush, &livePath);
-        }
-
-        // 3. 目盛り（0 / 35 / 70 / 100）
-        {
-            Gdiplus::Pen tickPen(tickColor, 1.0f);
-            Gdiplus::FontFamily fontFamily(L"Yu Gothic UI");
-            Gdiplus::Font tickFont(&fontFamily, static_cast<Gdiplus::REAL>(Scale(10)), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-            Gdiplus::SolidBrush textBrush(tickTextColor);
-            Gdiplus::StringFormat fmt;
-
-            const float tickTop = trackY + static_cast<float>(Scale(11));
-            const float tickBot = tickTop + static_cast<float>(Scale(4));
-            const float labelY = tickBot + static_cast<float>(Scale(2));
-
-            struct TickSpec { int val; const wchar_t* label; };
-            constexpr TickSpec kTicks[] = {
-                { 0, L"0 (暗)" },
-                { 35, L"35" },
-                { 70, L"70" },
-                { 100, L"100 (明)" },
-            };
-            for (const auto& tk : kTicks) {
-                const float tx = AutoNdAplToX(w, static_cast<double>(tk.val));
-                g.DrawLine(&tickPen, tx, tickTop, tx, tickBot);
-
-                Gdiplus::RectF textRect(tx - static_cast<float>(Scale(28)), labelY, static_cast<float>(Scale(56)), static_cast<float>(Scale(16)));
-                if (tk.val == 0) {
-                    fmt.SetAlignment(Gdiplus::StringAlignmentNear);
-                    textRect.X = tx - static_cast<float>(Scale(4));
-                } else if (tk.val == 100) {
-                    fmt.SetAlignment(Gdiplus::StringAlignmentFar);
-                    textRect.X = tx - static_cast<float>(Scale(52));
-                } else {
-                    fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
-                }
-                g.DrawString(tk.label, -1, &tickFont, textRect, &fmt, &textBrush);
-            }
-        }
-
-        // 4. 目標上限つまみ（全般タブのデュアルスライダーと統一デザイン）
-        {
-            const float outerR = static_cast<float>(Scale(9));
-            const float innerR = autoNdDragging_
-                ? static_cast<float>(Scale(4))
-                : (autoNdHoverThumb_ ? static_cast<float>(Scale(6)) : static_cast<float>(Scale(5)));
-
-            Gdiplus::SolidBrush shadowBrush(Gdiplus::Color(40, 0, 0, 0));
-            g.FillEllipse(&shadowBrush, xTarget - outerR, trackY - outerR + 1.0f, outerR * 2.0f, outerR * 2.0f);
-
-            Gdiplus::SolidBrush outerBrush(thumbFill);
-            g.FillEllipse(&outerBrush, xTarget - outerR, trackY - outerR, outerR * 2.0f, outerR * 2.0f);
-
-            Gdiplus::Pen borderPen(thumbBorder, 1.0f);
-            g.DrawEllipse(&borderPen, xTarget - outerR, trackY - outerR, outerR * 2.0f, outerR * 2.0f);
-
-            Gdiplus::SolidBrush innerBrush(accentColor);
-            g.FillEllipse(&innerBrush, xTarget - innerR, trackY - innerR, innerR * 2.0f, innerR * 2.0f);
-        }
-    }
-
-    BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
-    SelectObject(memDc, oldBmp);
-    DeleteDC(memDc);
-}
-
-LRESULT CALLBACK SettingsWindow::AutoNdSliderProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    auto* self = reinterpret_cast<SettingsWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    if (msg == WM_NCCREATE) {
-        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
-        self = reinterpret_cast<SettingsWindow*>(cs->lpCreateParams);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
-        return DefWindowProcW(hwnd, msg, wParam, lParam);
-    }
-    if (self != nullptr) {
-        return self->HandleAutoNdSliderMessage(hwnd, msg, wParam, lParam);
-    }
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
-}
-
-void SettingsWindow::ApplyAutoNdSliderTarget(int desiredEffective) {
-    AutoNdSettings orig = currentAutoNd_;
-    orig.timeOffsets = autoNdDragOrigOffsets_;
-    const double origOffset = GetCurrentAutoNdTimeOffset(orig);
-    const double rawBase = static_cast<double>(desiredEffective) - origOffset;
-    const int clampedBase = ClampInt(
-        static_cast<int>(std::lround(rawBase)),
-        kMinAutoNdTargetApl,
-        kMaxAutoNdTargetApl
-    );
-
-    currentAutoNd_.targetApl = clampedBase;
-    currentAutoNd_.timeOffsets = autoNdDragOrigOffsets_;
-
-    // 全体基準が端 (10 / 95) に突き当たってなお残差がある場合のみ、全スロットを平行シフトして端まで届かせる
-    const double residual = static_cast<double>(desiredEffective) - (static_cast<double>(clampedBase) + origOffset);
-    if (currentAutoNd_.learnTimeOfDay && std::fabs(residual) >= 0.5) {
-        for (double& off : currentAutoNd_.timeOffsets) {
-            const double shifted = std::clamp(off + residual, -kMaxAutoNdTimeOffset, kMaxAutoNdTimeOffset);
-            const double rounded = std::round(shifted * 10.0) / 10.0;
-            off = (std::fabs(rounded) < 0.05) ? 0.0 : rounded;
-        }
-    }
-}
-
-LRESULT SettingsWindow::HandleAutoNdSliderMessage(HWND sliderHwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    switch (msg) {
-        case WM_ERASEBKGND:
-            return 1;
-
-        case WM_PAINT: {
-            PAINTSTRUCT ps{};
-            HDC hdc = BeginPaint(sliderHwnd, &ps);
-            PaintAutoNdSlider(sliderHwnd, hdc);
-            EndPaint(sliderHwnd, &ps);
-            return 0;
-        }
-
-        case WM_PRINTCLIENT:
-        case WM_PRINT:
-            PaintAutoNdSlider(sliderHwnd, reinterpret_cast<HDC>(wParam));
-            return 0;
-
-        case WM_SETCURSOR:
-            if (LOWORD(lParam) == HTCLIENT) {
-                SetCursor(LoadCursorW(nullptr, (autoNdDragging_ || autoNdHoverThumb_) ? IDC_HAND : IDC_ARROW));
-                return TRUE;
-            }
-            break;
-
-        case WM_LBUTTONDOWN: {
-            const int x = static_cast<short>(LOWORD(lParam));
-            autoNdDragOrigTarget_ = currentAutoNd_.targetApl;
-            autoNdDragOrigOffsets_ = currentAutoNd_.timeOffsets;
-            autoNdDragging_ = true;
-            autoNdHoverThumb_ = true;
-            SetCapture(sliderHwnd);
-
-            ApplyAutoNdSliderTarget(AutoNdXToApl(sliderHwnd, x));
-            UpdateAutoNdTargetDisplay();
-            InvalidateRect(sliderHwnd, nullptr, FALSE);
-            return 0;
-        }
-
-        case WM_MOUSEMOVE: {
-            const int x = static_cast<short>(LOWORD(lParam));
-            const int y = static_cast<short>(HIWORD(lParam));
-            if (autoNdDragging_) {
-                const int prevEffective = GetEffectiveAutoNdTargetApl(currentAutoNd_);
-                const int desiredEffective = AutoNdXToApl(sliderHwnd, x);
-                if (desiredEffective != prevEffective) {
-                    ApplyAutoNdSliderTarget(desiredEffective);
-                    UpdateAutoNdTargetDisplay();
-                }
-            } else {
-                const bool hover = HitTestAutoNdThumb(sliderHwnd, x, y);
-                if (hover != autoNdHoverThumb_) {
-                    autoNdHoverThumb_ = hover;
-                    InvalidateRect(sliderHwnd, nullptr, FALSE);
-                }
-                if (!autoNdMouseTracking_) {
-                    TRACKMOUSEEVENT tme{};
-                    tme.cbSize = sizeof(tme);
-                    tme.dwFlags = TME_LEAVE;
-                    tme.hwndTrack = sliderHwnd;
-                    autoNdMouseTracking_ = (TrackMouseEvent(&tme) != FALSE);
-                }
-            }
-            return 0;
-        }
-
-        case WM_MOUSELEAVE:
-            autoNdMouseTracking_ = false;
-            if (!autoNdDragging_ && autoNdHoverThumb_) {
-                autoNdHoverThumb_ = false;
-                InvalidateRect(sliderHwnd, nullptr, FALSE);
-            }
-            return 0;
-
-        case WM_LBUTTONUP: {
-            if (autoNdDragging_) {
-                autoNdDragging_ = false;
-                if (GetCapture() == sliderHwnd) {
-                    ReleaseCapture();
-                }
-                UpdateAutoNdTargetDisplay();
-                InvalidateRect(sliderHwnd, nullptr, FALSE);
-                if (callbacks_.onCommitAutoNd) {
-                    callbacks_.onCommitAutoNd(currentAutoNd_);
-                }
-                RefreshAutoNdLiveMeter();
-            }
-            return 0;
-        }
-
-        case WM_CAPTURECHANGED:
-            if (autoNdDragging_) {
-                autoNdDragging_ = false;
-                currentAutoNd_.targetApl = autoNdDragOrigTarget_;
-                currentAutoNd_.timeOffsets = autoNdDragOrigOffsets_;
-                UpdateAutoNdTargetDisplay();
-                InvalidateRect(sliderHwnd, nullptr, FALSE);
-            }
-            return 0;
-
-        default:
-            break;
-    }
-
-    return DefWindowProcW(sliderHwnd, msg, wParam, lParam);
-}
-
-// ============================================================================
-// 設定ウィンドウ本体の構築・タブ切替・更新確認処理
-// ============================================================================
-
 LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* self = reinterpret_cast<SettingsWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (msg == WM_NCCREATE) {
@@ -2449,168 +1610,12 @@ void SettingsWindow::CreateControls(HWND hwnd) {
     SendMessageW(cmbTrayStyle_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"ダーク"));
     SendMessageW(cmbTrayStyle_, CB_SETCURSEL, static_cast<WPARAM>(ClampInt(static_cast<int>(currentTrayStyle_), 0, 3)), 0);
 
-    // ========================================================================
-    // タブ 1: オート ND（自動調光・統合ライブスライダー・時間帯指定）
-    // ========================================================================
-    autoNdControls_.clear();
-    const auto addAutoNd = [&](HWND h) { autoNdControls_.push_back(h); return h; };
-    {
-        const int gx = pageX;
-        const int gw = pageW;
-        const int ix = gx + Scale(16);
-
-        // 1. オート ND（自動調光）グループ
-        grpAutoNdMain_ = addAutoNd(CreateWindowExW(
-            0, L"BUTTON", L"オート ND（自動調光）",
-            WS_CHILD | BS_GROUPBOX,
-            gx, pageY, gw, Scale(154),
-            hwnd, nullptr, hInstance_, nullptr
-        ));
-        setFont(grpAutoNdMain_, uiFont_);
-
-        chkAutoNdEnabled_ = addAutoNd(CreateWindowExW(
-            0, L"BUTTON", L"オート ND を有効にする",
-            WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
-            ix, pageY + Scale(22), gw - Scale(32), Scale(21),
-            hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdChkAutoNdEnabled)), hInstance_, nullptr
-        ));
-        setFont(chkAutoNdEnabled_, uiFont_);
-
-        chkAutoNdLearn_ = addAutoNd(CreateWindowExW(
-            0, L"BUTTON", L"ユーザー操作による好みの明るさ変更を学習する",
-            WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
-            ix, pageY + Scale(46), gw - Scale(32), Scale(21),
-            hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdChkAutoNdLearn)), hInstance_, nullptr
-        ));
-        setFont(chkAutoNdLearn_, uiFont_);
-
-        chkAutoNdLearnTime_ = addAutoNd(CreateWindowExW(
-            0, L"BUTTON", L"時間帯ごとの明るさ変更を学習する",
-            WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
-            ix + Scale(20), pageY + Scale(69), gw - Scale(52), Scale(21),
-            hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdChkAutoNdLearnTime)), hInstance_, nullptr
-        ));
-        setFont(chkAutoNdLearnTime_, uiFont_);
-
-        chkAutoNdSlowBrighten_ = addAutoNd(CreateWindowExW(
-            0, L"BUTTON", L"明るさを上げるときはゆっくり変化させる",
-            WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
-            ix, pageY + Scale(93), gw - Scale(32), Scale(21),
-            hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdChkAutoNdSlowBrighten)), hInstance_, nullptr
-        ));
-        setFont(chkAutoNdSlowBrighten_, uiFont_);
-
-        chkAutoNdSched_ = addAutoNd(CreateWindowExW(
-            0, L"BUTTON", L"指定した時間帯のみ有効:",
-            WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
-            ix, pageY + Scale(120), Scale(186), Scale(24),
-            hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdChkAutoNdSched)), hInstance_, nullptr
-        ));
-        setFont(chkAutoNdSched_, uiFont_);
-
-        cmbAutoNdStart_ = addAutoNd(CreateWindowExW(
-            0, L"COMBOBOX", L"",
-            WS_CHILD | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
-            ix + Scale(190), pageY + Scale(118), Scale(82), Scale(220),
-            hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdCmbAutoNdStart)), hInstance_, nullptr
-        ));
-        setFont(cmbAutoNdStart_, uiFont_);
-
-        lblAutoNdTilde_ = addAutoNd(CreateWindowExW(
-            0, L"STATIC", L"〜",
-            WS_CHILD | SS_CENTER | SS_NOPREFIX,
-            ix + Scale(274), pageY + Scale(122), Scale(22), Scale(20),
-            hwnd, nullptr, hInstance_, nullptr
-        ));
-        setFont(lblAutoNdTilde_, uiFont_);
-
-        cmbAutoNdEnd_ = addAutoNd(CreateWindowExW(
-            0, L"COMBOBOX", L"",
-            WS_CHILD | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
-            ix + Scale(298), pageY + Scale(118), Scale(82), Scale(220),
-            hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdCmbAutoNdEnd)), hInstance_, nullptr
-        ));
-        setFont(cmbAutoNdEnd_, uiFont_);
-
-        // 00:00 〜 23:30 (30 分刻み 48 項目) を登録
-        for (int mins = 0; mins < 24 * 60; mins += 30) {
-            wchar_t tbuf[16]{};
-            std::swprintf(tbuf, ARRAYSIZE(tbuf), L"%02d:%02d", mins / 60, mins % 60);
-            SendMessageW(cmbAutoNdStart_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(tbuf));
-            SendMessageW(cmbAutoNdEnd_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(tbuf));
-        }
-
-        // 2. 明るさ上限の調整・学習グループ（リアルタイム画面光量バー＋目標上限つまみ統合）
-        const int liveY = pageY + Scale(162);
-        grpAutoNdLive_ = addAutoNd(CreateWindowExW(
-            0, L"BUTTON", L"明るさ上限の調整・学習",
-            WS_CHILD | BS_GROUPBOX,
-            gx, liveY, gw, Scale(226),
-            hwnd, nullptr, hInstance_, nullptr
-        ));
-        setFont(grpAutoNdLive_, uiFont_);
-
-        lblAutoNdCurrent_ = addAutoNd(CreateWindowExW(
-            0, L"STATIC", L"現在の画面光量: --",
-            WS_CHILD | SS_LEFT | SS_NOPREFIX,
-            ix, liveY + Scale(22), Scale(182), Scale(20),
-            hwnd, nullptr, hInstance_, nullptr
-        ));
-        setFont(lblAutoNdCurrent_, uiFont_);
-
-        lblAutoNdTargetValue_ = addAutoNd(CreateWindowExW(
-            0, L"STATIC", L"",
-            WS_CHILD | SS_RIGHT | SS_NOPREFIX,
-            gx + gw - Scale(240), liveY + Scale(22), Scale(224), Scale(20),
-            hwnd, nullptr, hInstance_, nullptr
-        ));
-        setFont(lblAutoNdTargetValue_, boldFont_);
-
-        autoNdSlider_ = addAutoNd(CreateWindowExW(
-            0, kAutoNdSliderClass, L"",
-            WS_CHILD,
-            gx + Scale(12), liveY + Scale(44), gw - Scale(24), Scale(54),
-            hwnd, nullptr, hInstance_, this
-        ));
-
-        lblAutoNdLiveStatus_ = addAutoNd(CreateWindowExW(
-            0, L"STATIC", L"状態: 停止中",
-            WS_CHILD | SS_LEFT | SS_NOPREFIX,
-            ix, liveY + Scale(102), gw - Scale(32), Scale(20),
-            hwnd, nullptr, hInstance_, nullptr
-        ));
-        setFont(lblAutoNdLiveStatus_, helpFont_);
-
-        const int uBtnH = Scale(28);
-        btnAutoNdLearnNow_ = addAutoNd(CreateWindowExW(
-            0, L"BUTTON", L"今の明るさを基準として学習",
-            WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
-            ix, liveY + Scale(128), Scale(204), uBtnH,
-            hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnAutoNdLearnNow)), hInstance_, nullptr
-        ));
-        setFont(btnAutoNdLearnNow_, uiFont_);
-
-        btnAutoNdResetLearn_ = addAutoNd(CreateWindowExW(
-            0, L"BUTTON", L"学習をリセット",
-            WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
-            ix + Scale(214), liveY + Scale(128), Scale(126), uBtnH,
-            hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnAutoNdResetLearn)), hInstance_, nullptr
-        ));
-        setFont(btnAutoNdResetLearn_, uiFont_);
-
-        lblAutoNdHint_ = addAutoNd(CreateWindowExW(
-            0, L"STATIC",
-            L"※ 色付きバー（現在の画面）がつまみ（目標上限）を超えると自動で減光し、\r\n"
-            L"　下回ると元の明るさへ戻ります（一時 OFF・緊急解除中は一時停止）。",
-            WS_CHILD | SS_LEFT | SS_NOPREFIX,
-            ix, liveY + Scale(166), gw - Scale(32), Scale(40),
-            hwnd, nullptr, hInstance_, nullptr
-        ));
-        setFont(lblAutoNdHint_, helpFont_);
-    }
+    CreateAutoNdTabControls(hwnd, pageX, pageY, pageW);
+    CreateTimelineTabControls(hwnd, pageX, pageY, pageW);
+    CreateAppRulesTabControls(hwnd, pageX, pageY, pageW);
 
     // ========================================================================
-    // タブ 2: NDGlass について（UClock の「UClock について」と完全同一の 3 段構成）
+    // タブ 4: NDGlass について（UClock の「UClock について」と完全同一の 3 段構成）
     // ========================================================================
     aboutControls_.clear();
     const auto addAbout = [&](HWND h) { aboutControls_.push_back(h); return h; };
@@ -2797,6 +1802,9 @@ void SettingsWindow::CreateControls(HWND hwnd) {
     UpdateLabels();
     suppressControlEvents_ = true;
     UpdateAutoNdUi();
+    UpdateTimelineUi();
+    RefreshAppRulesList();
+    RefreshRunningAppsDropdown();
     suppressControlEvents_ = false;
     SwitchTab(kTabGeneral, false);
 }
@@ -2804,12 +1812,20 @@ void SettingsWindow::CreateControls(HWND hwnd) {
 void SettingsWindow::SetActiveTabControlsVisible(bool visible) {
     const int genCmd = (visible && activeTab_ == kTabGeneral) ? SW_SHOW : SW_HIDE;
     const int autoCmd = (visible && activeTab_ == kTabAutoNd) ? SW_SHOW : SW_HIDE;
+    const int timelineCmd = (visible && activeTab_ == kTabTimeline) ? SW_SHOW : SW_HIDE;
+    const int appRuleCmd = (visible && activeTab_ == kTabAppRules) ? SW_SHOW : SW_HIDE;
     const int aboutCmd = (visible && activeTab_ == kTabAbout) ? SW_SHOW : SW_HIDE;
     for (HWND h : generalControls_) {
         ShowWindow(h, genCmd);
     }
     for (HWND h : autoNdControls_) {
         ShowWindow(h, autoCmd);
+    }
+    for (HWND h : timelineControls_) {
+        ShowWindow(h, timelineCmd);
+    }
+    for (HWND h : appRuleControls_) {
+        ShowWindow(h, appRuleCmd);
     }
     for (HWND h : aboutControls_) {
         ShowWindow(h, aboutCmd);
@@ -2819,6 +1835,7 @@ void SettingsWindow::SetActiveTabControlsVisible(bool visible) {
 void SettingsWindow::SyncAutoNdLiveTimer() {
     if (hwnd_ == nullptr || !IsWindow(hwnd_)) {
         autoNdLiveTimerActive_ = false;
+        timelineClockTimerActive_ = false;
         return;
     }
     const bool needLive = (activeTab_ == kTabAutoNd);
@@ -2834,147 +1851,26 @@ void SettingsWindow::SyncAutoNdLiveTimer() {
             callbacks_.onEndAutoNdPreview();
         }
     }
-}
 
-void SettingsWindow::RefreshAutoNdLiveMeter() {
-    if (hwnd_ == nullptr || !IsWindow(hwnd_)) {
-        return;
+    const bool needTimelineClock = (activeTab_ == kTabTimeline);
+    if (needTimelineClock) {
+        if (!timelineClockTimerActive_) {
+            SetTimer(hwnd_, kTimelineClockTimerId, kTimelineClockTimerMs, nullptr);
+            timelineClockTimerActive_ = true;
+        }
+    } else if (timelineClockTimerActive_) {
+        KillTimer(hwnd_, kTimelineClockTimerId);
+        timelineClockTimerActive_ = false;
     }
-    if (callbacks_.onQueryAutoNdLive) {
-        double apl = 0.0;
-        AutoNdLiveState state = AutoNdLiveState::Disabled;
-        liveAutoNdHasSample_ = callbacks_.onQueryAutoNdLive(apl, state);
-        liveAutoNdApl_ = apl;
-        liveAutoNdState_ = state;
-    }
-
-    wchar_t curBuf[96]{};
-    if (liveAutoNdHasSample_) {
-        std::swprintf(curBuf, ARRAYSIZE(curBuf), L"現在の画面光量: %.0f", liveAutoNdApl_);
-    } else {
-        std::swprintf(curBuf, ARRAYSIZE(curBuf), L"現在の画面光量: 計測待機中");
-    }
-    const std::wstring curText(curBuf);
-    if (curText != lastLiveCurrentText_) {
-        lastLiveCurrentText_ = curText;
-        SetWindowTextW(lblAutoNdCurrent_, curText.c_str());
-    }
-
-    wchar_t learnStr[64]{};
-    if (currentAutoNd_.learnedCount > 0) {
-        std::swprintf(learnStr, ARRAYSIZE(learnStr), L"学習 %d 回", currentAutoNd_.learnedCount);
-    } else {
-        std::swprintf(learnStr, ARRAYSIZE(learnStr), L"既定値");
-    }
-
-    wchar_t stateStr[96]{};
-    switch (liveAutoNdState_) {
-        case AutoNdLiveState::Disabled:
-            std::swprintf(stateStr, ARRAYSIZE(stateStr), L"停止中（オート ND OFF）");
-            break;
-        case AutoNdLiveState::OutsideSchedule:
-            std::swprintf(
-                stateStr,
-                ARRAYSIZE(stateStr),
-                L"時間帯外・待機中（%02d:%02d 〜 %02d:%02d）",
-                currentAutoNd_.startMinutes / 60, currentAutoNd_.startMinutes % 60,
-                currentAutoNd_.endMinutes / 60, currentAutoNd_.endMinutes % 60
-            );
-            break;
-        case AutoNdLiveState::PausedByDimmerOff:
-            std::swprintf(stateStr, ARRAYSIZE(stateStr), L"一時停止中（フィルター一時 OFF）");
-            break;
-        case AutoNdLiveState::PausedByReset:
-            std::swprintf(stateStr, ARRAYSIZE(stateStr), L"一時停止中（リセット後）");
-            break;
-        case AutoNdLiveState::PausedByFullscreen:
-            std::swprintf(stateStr, ARRAYSIZE(stateStr), L"一時停止中（フルスクリーン）");
-            break;
-        case AutoNdLiveState::Running:
-            if (liveAutoNdHasSample_ &&
-                liveAutoNdApl_ > ComputeAutoNdOverThreshold(GetEffectiveAutoNdTargetApl(currentAutoNd_))) {
-                std::swprintf(stateStr, ARRAYSIZE(stateStr), L"稼働中（上限超過・自動減光）");
-            } else {
-                std::swprintf(stateStr, ARRAYSIZE(stateStr), L"稼働中（快適範囲内）");
-            }
-            break;
-    }
-
-    wchar_t status[256]{};
-    std::swprintf(status, ARRAYSIZE(status), L"状態: %s  \u2022  %s", stateStr, learnStr);
-    const std::wstring statusText(status);
-    if (statusText != lastLiveStatusText_) {
-        lastLiveStatusText_ = statusText;
-        SetWindowTextW(lblAutoNdLiveStatus_, statusText.c_str());
-    }
-
-    UpdateAutoNdTargetDisplay();
-
-    const int effTarget = GetEffectiveAutoNdTargetApl(currentAutoNd_);
-    const bool sliderVisualChanged =
-        (liveAutoNdHasSample_ != lastLiveRenderedHasSample_) ||
-        (effTarget != lastLiveRenderedTarget_) ||
-        (liveAutoNdHasSample_ && std::fabs(liveAutoNdApl_ - lastLiveRenderedApl_) >= 0.4);
-    if (sliderVisualChanged && autoNdSlider_ != nullptr) {
-        lastLiveRenderedHasSample_ = liveAutoNdHasSample_;
-        lastLiveRenderedApl_ = liveAutoNdApl_;
-        lastLiveRenderedTarget_ = effTarget;
-        InvalidateRect(autoNdSlider_, nullptr, FALSE);
-    }
-}
-
-void SettingsWindow::UpdateAutoNdTargetDisplay() {
-    if (hwnd_ == nullptr || !IsWindow(hwnd_)) {
-        return;
-    }
-    const int effTarget = GetEffectiveAutoNdTargetApl(currentAutoNd_);
-    const int roundedOff = static_cast<int>(std::lround(GetCurrentAutoNdTimeOffset(currentAutoNd_)));
-    wchar_t valBuf[96]{};
-    if (roundedOff != 0) {
-        std::swprintf(valBuf, ARRAYSIZE(valBuf), L"目標上限: %d（時間帯 %+d）", effTarget, roundedOff);
-    } else {
-        std::swprintf(valBuf, ARRAYSIZE(valBuf), L"目標上限: %d", effTarget);
-    }
-    const std::wstring targetText(valBuf);
-    if (targetText != lastLiveTargetText_) {
-        lastLiveTargetText_ = targetText;
-        SetWindowTextW(lblAutoNdTargetValue_, targetText.c_str());
-    }
-    if (effTarget != lastLiveRenderedTarget_ && autoNdSlider_ != nullptr) {
-        lastLiveRenderedTarget_ = effTarget;
-        InvalidateRect(autoNdSlider_, nullptr, FALSE);
-    }
-}
-
-void SettingsWindow::UpdateAutoNdUi() {
-    if (hwnd_ == nullptr || !IsWindow(hwnd_)) {
-        return;
-    }
-    SendMessageW(chkAutoNdEnabled_, BM_SETCHECK, currentAutoNd_.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(chkAutoNdLearn_, BM_SETCHECK, currentAutoNd_.learnFromWheel ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(chkAutoNdLearnTime_, BM_SETCHECK, currentAutoNd_.learnTimeOfDay ? BST_CHECKED : BST_UNCHECKED, 0);
-    EnableWindow(chkAutoNdLearnTime_, currentAutoNd_.learnFromWheel ? TRUE : FALSE);
-    SendMessageW(chkAutoNdSlowBrighten_, BM_SETCHECK, currentAutoNd_.slowBrighten ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(chkAutoNdSched_, BM_SETCHECK, currentAutoNd_.scheduleEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
-
-    const int startIdx = ClampInt(currentAutoNd_.startMinutes / 30, 0, 47);
-    const int endIdx = ClampInt(currentAutoNd_.endMinutes / 30, 0, 47);
-    SendMessageW(cmbAutoNdStart_, CB_SETCURSEL, static_cast<WPARAM>(startIdx), 0);
-    SendMessageW(cmbAutoNdEnd_, CB_SETCURSEL, static_cast<WPARAM>(endIdx), 0);
-
-    EnableWindow(cmbAutoNdStart_, currentAutoNd_.scheduleEnabled ? TRUE : FALSE);
-    EnableWindow(cmbAutoNdEnd_, currentAutoNd_.scheduleEnabled ? TRUE : FALSE);
-
-    UpdateAutoNdTargetDisplay();
-    RefreshAutoNdLiveMeter();
 }
 
 void SettingsWindow::SwitchTab(int tabIndex, bool animate) {
     const int targetTab = ClampInt(tabIndex, kTabGeneral, kTabAbout);
     const bool tabChanged = (targetTab != activeTab_);
 
-    // 「NDGlass について」タブには初期化対象がないため「既定に戻す」を無効化（UClock と同一）
-    EnableWindow(btnResetDefaults_, (targetTab != kTabAbout) ? TRUE : FALSE);
+    // ユーザーデータ保護のため、既定に戻すは「全般」「オート ND」タブのみ有効化
+    const bool canResetTab = (targetTab == kTabGeneral || targetTab == kTabAutoNd);
+    EnableWindow(btnResetDefaults_, canResetTab ? TRUE : FALSE);
 
     if (animate && tabChanged) {
         paneFading_ = false;
@@ -2996,6 +1892,8 @@ void SettingsWindow::SwitchTab(int tabIndex, bool animate) {
         StartSidebarBarAnimation(targetTab, true);
         if (activeTab_ == kTabAutoNd) {
             RefreshAutoNdLiveMeter();
+        } else if (activeTab_ == kTabTimeline) {
+            UpdateTimelineUi();
         }
         SyncAutoNdLiveTimer();
 
@@ -3016,6 +1914,8 @@ void SettingsWindow::SwitchTab(int tabIndex, bool animate) {
     StartSidebarBarAnimation(targetTab, false);
     if (activeTab_ == kTabAutoNd) {
         RefreshAutoNdLiveMeter();
+    } else if (activeTab_ == kTabTimeline) {
+        UpdateTimelineUi();
     }
     SyncAutoNdLiveTimer();
     SetActiveTabControlsVisible(true);
@@ -3109,8 +2009,16 @@ void SettingsWindow::HandleMinSliderReleased(int candidateMin) {
 }
 
 void SettingsWindow::HandleResetDefaults() {
+    if (activeTab_ == kTabAppRules || activeTab_ == kTabTimeline || activeTab_ == kTabAbout) {
+        return;
+    }
     if (activeTab_ == kTabAutoNd) {
-        currentAutoNd_ = AutoNdSettings{};
+        // 動作設定（スイッチ・スケジュール）のみ既定値へ戻し、学習データ（ベース光量・回数・時間帯カーブ）は保護する
+        AutoNdSettings defaults{};
+        defaults.targetApl = currentAutoNd_.targetApl;
+        defaults.learnedCount = currentAutoNd_.learnedCount;
+        defaults.timeOffsets = currentAutoNd_.timeOffsets;
+        currentAutoNd_ = defaults;
         suppressControlEvents_ = true;
         UpdateAutoNdUi();
         suppressControlEvents_ = false;
@@ -3298,6 +2206,12 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (wParam == kAutoNdLiveTimerId) {
                 if (activeTab_ == kTabAutoNd && !paneFading_) {
                     RefreshAutoNdLiveMeter();
+                }
+                return 0;
+            }
+            if (wParam == kTimelineClockTimerId) {
+                if (activeTab_ == kTabTimeline && !paneFading_) {
+                    UpdateTimelineUi();
                 }
                 return 0;
             }
@@ -3524,13 +2438,79 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     return 0;
 
                 case kIdBtnAutoNdResetLearn:
-                    if (callbacks_.onResetAutoNdLearning) {
+                    if (MessageBoxW(
+                            hwnd,
+                            L"オート ND の学習データ（ベース光量・学習回数・時間帯カーブ）を既定値へリセットしますか？",
+                            L"NDGlass",
+                            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES &&
+                        callbacks_.onResetAutoNdLearning) {
                         AutoNdSettings updated = currentAutoNd_;
                         callbacks_.onResetAutoNdLearning(updated);
                         currentAutoNd_ = updated;
                         suppressControlEvents_ = true;
                         UpdateAutoNdUi();
                         suppressControlEvents_ = false;
+                    }
+                    return 0;
+
+                case kIdBtnTimelineExport:
+                    ExportTimelineProfile();
+                    return 0;
+
+                case kIdBtnTimelineImport:
+                    ImportTimelineProfile();
+                    return 0;
+
+                case kIdBtnTimelineResetCurve:
+                    if (MessageBoxW(
+                            hwnd,
+                            L"時間帯ごとの光量補正（8 区分）をすべて ±0 にリセットしますか？",
+                            L"NDGlass",
+                            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES) {
+                        currentAutoNd_.timeOffsets.fill(0.0);
+                        suppressControlEvents_ = true;
+                        UpdateTimelineUi();
+                        UpdateAutoNdTargetDisplay();
+                        suppressControlEvents_ = false;
+                        if (callbacks_.onCommitAutoNd) {
+                            callbacks_.onCommitAutoNd(currentAutoNd_);
+                        }
+                    }
+                    return 0;
+
+                case kIdChkAppRulesEnabled:
+                    currentAppRulesEnabled_ = (SendMessageW(chkAppRulesEnabled_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    RefreshAppRulesList();
+                    if (callbacks_.onCommitAppRules) {
+                        callbacks_.onCommitAppRules(currentAppRulesEnabled_, currentAppRules_);
+                    }
+                    return 0;
+
+                case kIdCmbAppRuleProc:
+                    if (HIWORD(wParam) == CBN_DROPDOWN) {
+                        RefreshRunningAppsDropdown();
+                    } else if (HIWORD(wParam) == CBN_SELCHANGE) {
+                        HandleAppRuleProcSelectionChanged();
+                    } else if (HIWORD(wParam) == CBN_EDITCHANGE) {
+                        pendingEditAppId_.clear();
+                    }
+                    return 0;
+
+                case kIdCmbAppRuleAction:
+                    if (HIWORD(wParam) == CBN_SELCHANGE) {
+                        UpdateAppRuleEditorControls();
+                    }
+                    return 0;
+
+                case kIdBtnAppRuleSave:
+                    CommitAppRuleFromEditor();
+                    return 0;
+
+                case kIdBtnAppRuleDelete:
+                    if (appRuleEditingIndex_ >= 0) {
+                        CancelEditAppRule(true);
+                    } else {
+                        DeleteSelectedAppRule();
                     }
                     return 0;
 
@@ -3566,8 +2546,15 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     HandleResetDefaults();
                     return 0;
 
-                case kIdBtnClose:
                 case IDCANCEL:
+                    if (activeTab_ == kTabAppRules && appRuleEditingIndex_ >= 0) {
+                        CancelEditAppRule(true);
+                        return 0;
+                    }
+                    DestroyWindow(hwnd);
+                    return 0;
+
+                case kIdBtnClose:
                     DestroyWindow(hwnd);
                     return 0;
 
@@ -3607,6 +2594,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             } else if (id == kIdAboutVersionLabel || id == kIdAboutDescLabel ||
                        ctrl == lblRangeHint_ ||
                        ctrl == lblAutoNdHint_ || ctrl == lblAutoNdLiveStatus_ ||
+                       ctrl == lblTimelineHint_ || ctrl == lblAppRuleHint_ ||
                        ctrl == lblUpdateStatus_ || ctrl == lblIniHint_) {
                 SetTextColor(hdc, RGB(96, 96, 96));
             } else {
@@ -3622,6 +2610,8 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_DESTROY:
             KillTimer(hwnd, kAutoNdLiveTimerId);
             autoNdLiveTimerActive_ = false;
+            KillTimer(hwnd, kTimelineClockTimerId);
+            timelineClockTimerActive_ = false;
             if (callbacks_.onEndAutoNdPreview) {
                 callbacks_.onEndAutoNdPreview();
             }
@@ -3632,6 +2622,8 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (paneBackBmp_ != nullptr) { DeleteObject(paneBackBmp_); paneBackBmp_ = nullptr; paneBackW_ = paneBackH_ = 0; }
             if (rangeBackBmp_ != nullptr) { DeleteObject(rangeBackBmp_); rangeBackBmp_ = nullptr; rangeBackW_ = rangeBackH_ = 0; }
             if (autoNdBackBmp_ != nullptr) { DeleteObject(autoNdBackBmp_); autoNdBackBmp_ = nullptr; autoNdBackW_ = autoNdBackH_ = 0; }
+            if (timelineBackBmp_ != nullptr) { DeleteObject(timelineBackBmp_); timelineBackBmp_ = nullptr; timelineBackW_ = timelineBackH_ = 0; }
+            if (appRuleListBackBmp_ != nullptr) { DeleteObject(appRuleListBackBmp_); appRuleListBackBmp_ = nullptr; appRuleListBackW_ = appRuleListBackH_ = 0; }
             lastLiveCurrentText_.clear();
             lastLiveTargetText_.clear();
             lastLiveStatusText_.clear();
@@ -3641,6 +2633,17 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             sidebarMouseTracking_ = false;
             rangeMouseTracking_ = false;
             autoNdMouseTracking_ = false;
+            timelineMouseTracking_ = false;
+            appRuleMouseTracking_ = false;
+            appRuleSelectedIndex_ = -1;
+            appRuleHoverIndex_ = -1;
+            appRuleEditingIndex_ = -1;
+            appRuleHoverEditIcon_ = false;
+            appRuleScrollOffset_ = 0;
+            appRuleScrollHovered_ = false;
+            appRuleScrollDragging_ = false;
+            appRuleScrollDragGrabY_ = 0.0f;
+            pendingEditAppId_.clear();
             navIndicatorInit_ = false;
             navAnimating_ = false;
             paneFading_ = false;
@@ -3652,19 +2655,26 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (fluentIconFont_ != nullptr) { DeleteObject(fluentIconFont_); fluentIconFont_ = nullptr; }
             if (pageBgBrush_ != nullptr) { DeleteObject(pageBgBrush_); pageBgBrush_ = nullptr; }
             if (bigAppIcon_ != nullptr) { DestroyIcon(bigAppIcon_); bigAppIcon_ = nullptr; }
+            ClearAppRuleIconCache();
             generalControls_.clear();
             autoNdControls_.clear();
+            timelineControls_.clear();
+            appRuleControls_.clear();
             aboutControls_.clear();
             hwnd_ = nullptr;
             sidebarHwnd_ = nullptr;
             paneFadeHwnd_ = nullptr;
             rangeSlider_ = nullptr;
             autoNdSlider_ = nullptr;
+            timelineChart_ = nullptr;
+            listAppRules_ = nullptr;
             activeTab_ = kTabGeneral;
             dragTarget_ = DragTarget::None;
             hoverTarget_ = DragTarget::None;
             autoNdDragging_ = false;
             autoNdHoverThumb_ = false;
+            timelineDragSlot_ = -1;
+            timelineHoverSlot_ = -1;
             return 0;
 
         default:

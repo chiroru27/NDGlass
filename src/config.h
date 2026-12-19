@@ -4,6 +4,7 @@
 #include "dimmer.h"
 
 #include <string>
+#include <vector>
 
 // 設定ファイル (INI) の永続化・レジストリ不使用のスタートアップ管理 (shell:startup)・テーマ読み取り
 
@@ -16,6 +17,30 @@ enum class TrayIconStyle {
     Dark = 3,     // ダーク（ダークテーマ向けの白系モノクロ）
 };
 
+enum class AppRuleTrigger {
+    ForegroundMaximized = 0, // 前面＋最大化（フルスクリーン含む）
+    ForegroundAlways = 1,    // 前面にあるとき
+};
+
+enum class AppRuleAction {
+    Bypass100 = 0,       // 一時解除（100%）
+    FixedBrightness = 1, // 指定の明るさ（10% ～ 100%）
+};
+
+constexpr size_t kMaxAppRules = 64;
+constexpr int kMinAppRuleBrightnessPercent = 10;
+
+struct AppRule {
+    std::wstring processName; // 小文字正規化済みの実行ファイル名（例: chrome.exe, msedge.exe）
+    std::wstring appId;       // PWA / Store アプリ識別用の小文字 AppUserModelID（通常アプリは空）
+    std::wstring displayName; // 一覧・トレイに表示する任意の名前（空なら processName を表示）
+    std::wstring exePath;     // アイコン表示用の実行ファイルフルパス（任意・空可）
+    AppRuleTrigger trigger = AppRuleTrigger::ForegroundMaximized;
+    AppRuleAction action = AppRuleAction::Bypass100;
+    int brightnessPercent = 100;
+    bool enabled = true;
+};
+
 struct AppConfig {
     int gainPercent = kHardMaxGainPercent;
     bool enabled = true;
@@ -26,8 +51,19 @@ struct AppConfig {
     bool smoothTransition = true;
     bool fullscreenBypass = false;
     TrayIconStyle trayIconStyle = TrayIconStyle::Original;
+    bool appRulesEnabled = true;
+    std::vector<AppRule> appRules;
     AutoNdSettings autoNd;
 };
+
+// プロセス名（またはパス）を小文字の実行ファイル名へ正規化する（不正文字・区切り文字を除去）
+std::wstring NormalizeAppRuleProcessName(const std::wstring& raw);
+
+// 表示名を正規化する（前後空白・区切り文字・不可視制御文字を除去）
+std::wstring SanitizeAppRuleDisplayName(const std::wstring& raw);
+
+// AppUserModelID を小文字正規化する（区切り文字・制御文字を除去）
+std::wstring NormalizeAppRuleAppId(const std::wstring& raw);
 
 // 自身の実行ファイル (.exe) のフルパスを取得する
 std::wstring GetExecutablePath();

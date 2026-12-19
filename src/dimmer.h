@@ -72,6 +72,12 @@ public:
     bool SetTemporaryBypass(bool bypass, double durationMs = 360.0);
     bool IsTemporaryBypassed() const { return temporaryBypass_; }
 
+    // アプリ別ルールによる一時明るさ上書き（-1 で解除、内部設定は変更せず滑らかに往復する）
+    bool SetAppRuleOverride(int percent, double durationMs = 320.0);
+    bool ClearAppRuleOverride(double durationMs = 320.0);
+    bool IsAppRuleOverridden() const { return appRuleOverridePercent_ >= 0; }
+    int GetAppRuleOverridePercent() const { return appRuleOverridePercent_; }
+
     // 緊急解除・リセット用: 上限設定に関わらず無条件で 100% へ戻す（緊急時は animate=false で即時 0ms）
     bool Reset(bool animate = false);
 
@@ -89,8 +95,16 @@ public:
     int GetMinGainPercent() const { return minGainPercent_; }
     int GetMaxGainPercent() const { return maxGainPercent_; }
 
-    // 目標として設定されている実効明るさ (%) を返す（一時 OFF またはフルスクリーン一時解除中は 100）
-    int GetEffectiveGainPercent() const { return (enabled_ && !temporaryBypass_) ? gainPercent_ : kHardMaxGainPercent; }
+    // 目標として設定されている実効明るさ (%) を返す（一時 OFF／フルスクリーン一時解除中は 100、アプリ別ルール時はその指定値）
+    int GetEffectiveGainPercent() const {
+        if (!enabled_ || temporaryBypass_) {
+            return kHardMaxGainPercent;
+        }
+        if (appRuleOverridePercent_ >= 0) {
+            return appRuleOverridePercent_;
+        }
+        return gainPercent_;
+    }
 
     // 補間アニメーション中の現在適用済み明るさ (%) を小数精度で返す（トレイ円弧アニメ用）
     float GetCurrentAppliedGainPercent() const { return currentAppliedGain_ * 100.0f; }
@@ -106,6 +120,7 @@ private:
     bool initialized_ = false;
     bool enabled_ = true;
     bool temporaryBypass_ = false;
+    int appRuleOverridePercent_ = -1;
     bool smoothTransition_ = true;
     int minGainPercent_ = kDefaultMinGainPercent;
     int maxGainPercent_ = kDefaultMaxGainPercent;

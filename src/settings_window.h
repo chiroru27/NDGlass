@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "auto_nd.h"
@@ -35,6 +36,8 @@ struct SettingsCallbacks {
     std::function<void(bool autoStart)> onCommitAutoStart;
     // トレイアイコンスタイルの変更反映と保存
     std::function<void(TrayIconStyle style)> onCommitTrayIconStyle;
+    // アプリ別ルール（全体 ON/OFF とルール一覧）の反映と保存
+    std::function<void(bool enabled, const std::vector<AppRule>& rules)> onCommitAppRules;
     // オート ND 設定の反映と保存
     std::function<void(const AutoNdSettings& settings)> onCommitAutoNd;
     // 現在の画面光量を即座に目標上限として学習する
@@ -67,6 +70,8 @@ public:
         bool fullscreenBypass,
         bool autoStartEnabled,
         TrayIconStyle trayIconStyle,
+        bool appRulesEnabled,
+        const std::vector<AppRule>& appRules,
         const AutoNdSettings& autoNdSettings,
         SettingsCallbacks callbacks
     );
@@ -80,6 +85,8 @@ public:
         bool fullscreenBypass,
         bool autoStartEnabled,
         TrayIconStyle trayIconStyle,
+        bool appRulesEnabled,
+        const std::vector<AppRule>& appRules,
         const AutoNdSettings& autoNdSettings
     );
 
@@ -107,14 +114,21 @@ private:
     static LRESULT CALLBACK PaneFadeOverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK RangeSliderProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK AutoNdSliderProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK TimelineChartProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK AppRuleListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleSidebarMessage(HWND sidebarHwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandlePaneFadeMessage(HWND fadeHwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleRangeSliderMessage(HWND sliderHwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleAutoNdSliderMessage(HWND sliderHwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    LRESULT HandleTimelineChartMessage(HWND chartHwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    LRESULT HandleAppRuleListMessage(HWND listHwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     void CreateControls(HWND hwnd);
+    void CreateAutoNdTabControls(HWND hwnd, int pageX, int pageY, int pageW);
+    void CreateTimelineTabControls(HWND hwnd, int pageX, int pageY, int pageW);
+    void CreateAppRulesTabControls(HWND hwnd, int pageX, int pageY, int pageW);
     void SetActiveTabControlsVisible(bool visible);
     void SwitchTab(int tabIndex, bool animate = true);
     void StartSidebarBarAnimation(int newTab, bool animate);
@@ -128,12 +142,28 @@ private:
     void UpdateAutoNdTargetDisplay();
     void ApplyAutoNdSliderTarget(int desiredEffective);
     void UpdateAutoNdUi();
+    void UpdateTimelineUi();
+    void ExportTimelineProfile();
+    void ImportTimelineProfile();
+    void RefreshAppRulesList();
+    void RefreshRunningAppsDropdown();
+    void HandleAppRuleProcSelectionChanged();
+    void BeginEditAppRule(int index);
+    void CancelEditAppRule(bool clearFields = true);
+    void LoadSelectedAppRuleIntoEditor(int index);
+    void UpdateAppRuleEditorControls();
+    void CommitAppRuleFromEditor();
+    void DeleteSelectedAppRule();
+    HICON GetOrLoadAppRuleIcon(const AppRule& rule);
+    void ClearAppRuleIconCache();
     void RefreshAutoNdLiveMeter();
     void SyncAutoNdLiveTimer();
     void PaintMainBackground(HWND hwnd, HDC hdc) const;
     void PaintSidebar(HWND sidebarHwnd, HDC hdc);
     void PaintRangeSlider(HWND sliderHwnd, HDC hdc);
     void PaintAutoNdSlider(HWND sliderHwnd, HDC hdc);
+    void PaintTimelineChart(HWND chartHwnd, HDC hdc);
+    void PaintAppRuleList(HWND listHwnd, HDC hdc);
 
     int RangeXToPercent(HWND sliderHwnd, int x) const;
     float RangePercentToX(int width, int percent) const;
@@ -141,6 +171,8 @@ private:
     float AutoNdAplToX(int width, double apl) const;
     int AutoNdXToApl(HWND sliderHwnd, int x) const;
     bool HitTestAutoNdThumb(HWND sliderHwnd, int x, int y) const;
+    int HitTestTimelineNode(HWND chartHwnd, int x, int y) const;
+    double TimelineYToOffset(HWND chartHwnd, int y) const;
     int HitTestSidebar(HWND sidebarHwnd, int y) const;
 
     void HandleMinSliderReleased(int candidateMin);
@@ -206,6 +238,12 @@ private:
     HBITMAP autoNdBackBmp_ = nullptr;
     int autoNdBackW_ = 0;
     int autoNdBackH_ = 0;
+    HBITMAP timelineBackBmp_ = nullptr;
+    int timelineBackW_ = 0;
+    int timelineBackH_ = 0;
+    HBITMAP appRuleListBackBmp_ = nullptr;
+    int appRuleListBackW_ = 0;
+    int appRuleListBackH_ = 0;
 
     // タブ 0: 全般
     std::vector<HWND> generalControls_;
@@ -246,7 +284,39 @@ private:
     HWND btnAutoNdResetLearn_ = nullptr;
     HWND lblAutoNdHint_ = nullptr;
 
-    // タブ 2: NDGlass について（UClock と同一の 3 段構成）
+    // タブ 2: タイムライン（24 時間 EQ 学習カーブ・エクスポート／インポート）
+    std::vector<HWND> timelineControls_;
+    HWND grpTimelineChart_ = nullptr;
+    HWND lblTimelineHeader_ = nullptr;
+    HWND timelineChart_ = nullptr;
+    HWND lblTimelineHint_ = nullptr;
+    HWND grpTimelineSummary_ = nullptr;
+    HWND lblTimelineStats_ = nullptr;
+    HWND lblTimelineTrend_ = nullptr;
+    HWND btnTimelineExport_ = nullptr;
+    HWND btnTimelineImport_ = nullptr;
+    HWND btnTimelineResetCurve_ = nullptr;
+
+    // タブ 3: アプリ別ルール
+    std::vector<HWND> appRuleControls_;
+    HWND chkAppRulesEnabled_ = nullptr;
+    HWND grpAppRuleList_ = nullptr;
+    HWND listAppRules_ = nullptr;
+    HWND grpAppRuleEdit_ = nullptr;
+    HWND lblAppRuleProc_ = nullptr;
+    HWND cmbAppRuleProc_ = nullptr;
+    HWND lblAppRuleTitle_ = nullptr;
+    HWND edtAppRuleTitle_ = nullptr;
+    HWND lblAppRuleTrigger_ = nullptr;
+    HWND cmbAppRuleTrigger_ = nullptr;
+    HWND lblAppRuleAction_ = nullptr;
+    HWND cmbAppRuleAction_ = nullptr;
+    HWND cmbAppRuleBrightness_ = nullptr;
+    HWND btnAppRuleSave_ = nullptr;
+    HWND btnAppRuleDelete_ = nullptr;
+    HWND lblAppRuleHint_ = nullptr;
+
+    // タブ 4: NDGlass について（UClock と同一の 3 段構成）
     std::vector<HWND> aboutControls_;
     HWND picAboutIcon_ = nullptr;
     HWND lblAboutTitle_ = nullptr;
@@ -278,6 +348,8 @@ private:
     bool currentFullscreenBypass_ = false;
     bool currentAutoStart_ = false;
     TrayIconStyle currentTrayStyle_ = TrayIconStyle::Original;
+    bool currentAppRulesEnabled_ = true;
+    std::vector<AppRule> currentAppRules_;
     AutoNdSettings currentAutoNd_;
     double liveAutoNdApl_ = 0.0;
     bool liveAutoNdHasSample_ = false;
@@ -289,6 +361,7 @@ private:
     int lastLiveRenderedTarget_ = -1;
     bool lastLiveRenderedHasSample_ = false;
     bool autoNdLiveTimerActive_ = false;
+    bool timelineClockTimerActive_ = false;
     bool suppressControlEvents_ = false;
 
     DragTarget dragTarget_ = DragTarget::None;
@@ -297,6 +370,23 @@ private:
     bool autoNdHoverThumb_ = false;
     int autoNdDragOrigTarget_ = kDefaultAutoNdTargetApl;
     std::array<double, kAutoNdTimeSlotCount> autoNdDragOrigOffsets_{};
+    int timelineDragSlot_ = -1;
+    int timelineHoverSlot_ = -1;
+    double timelineDragOrigOffset_ = 0.0;
+    bool timelineMouseTracking_ = false;
+    int appRuleSelectedIndex_ = -1;
+    int appRuleHoverIndex_ = -1;
+    int appRuleEditingIndex_ = -1;
+    bool appRuleHoverEditIcon_ = false;
+    int appRuleScrollOffset_ = 0;
+    bool appRuleScrollHovered_ = false;
+    bool appRuleScrollDragging_ = false;
+    float appRuleScrollDragGrabY_ = 0.0f;
+    bool appRuleMouseTracking_ = false;
+    std::unordered_map<std::wstring, HICON> appRuleIconCache_;
+    std::unordered_map<std::wstring, std::wstring> runningAppPathMap_;
+    std::vector<RunningAppEntry> runningAppsCache_;
+    std::wstring pendingEditAppId_;
     bool sidebarMouseTracking_ = false;
     bool rangeMouseTracking_ = false;
     bool autoNdMouseTracking_ = false;

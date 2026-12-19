@@ -29,6 +29,9 @@ constexpr wchar_t kIniKeyStep[] = L"StepPercent";
 constexpr wchar_t kIniKeySmooth[] = L"SmoothTransition";
 constexpr wchar_t kIniKeyFullscreenBypass[] = L"FullscreenBypass";
 constexpr wchar_t kIniKeyTrayIconStyle[] = L"TrayIconStyle";
+constexpr wchar_t kIniKeyAppRulesEnabled[] = L"AppRulesEnabled";
+constexpr wchar_t kIniSectionAppRules[] = L"AppRules";
+constexpr wchar_t kIniKeyAppRulesCount[] = L"Count";
 constexpr wchar_t kIniKeyAutoNdEnabled[] = L"AutoNdEnabled";
 constexpr wchar_t kIniKeyAutoNdLearn[] = L"AutoNdLearnFromWheel";
 constexpr wchar_t kIniKeyAutoNdLearnTime[] = L"AutoNdLearnTimeOfDay";
@@ -180,6 +183,111 @@ std::wstring FormatTimeOffsets(const std::array<double, kAutoNdTimeSlotCount>& o
     return out;
 }
 
+std::wstring SanitizeAppRuleExePath(const std::wstring& raw) {
+    std::wstring out;
+    out.reserve((std::min)(raw.size(), static_cast<size_t>(520)));
+    for (wchar_t ch : raw) {
+        if (ch < 0x20 || ch == L'|' || ch == L'\r' || ch == L'\n') {
+            continue;
+        }
+        out.push_back(ch);
+        if (out.size() >= 520) {
+            break;
+        }
+    }
+    return out;
+}
+
+std::wstring ToLowerAsciiForKey(const std::wstring& s) {
+    std::wstring out = s;
+    for (wchar_t& ch : out) {
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+    }
+    return out;
+}
+
+bool ParseAppRuleLine(const wchar_t* text, AppRule& outRule) {
+    if (text == nullptr || text[0] == L'\0') {
+        return false;
+    }
+    // 形式: enabled|processName|trigger|action|brightness[|exePath[|displayName[|appId]]]
+    std::vector<std::wstring> parts;
+    const wchar_t* p = text;
+    while (true) {
+        const wchar_t* sep = std::wcschr(p, L'|');
+        if (sep == nullptr) {
+            parts.emplace_back(p);
+            break;
+        }
+        parts.emplace_back(p, static_cast<size_t>(sep - p));
+        p = sep + 1;
+    }
+    if (parts.size() < 5) {
+        return false;
+    }
+    const std::wstring normName = NormalizeAppRuleProcessName(parts[1]);
+    if (normName.empty()) {
+        return false;
+    }
+
+    AppRule r;
+    r.enabled = (_wtoi(parts[0].c_str()) != 0);
+    r.processName = normName;
+    if (parts.size() >= 6) {
+        r.exePath = SanitizeAppRuleExePath(parts[5]);
+    }
+    if (parts.size() >= 7) {
+        r.displayName = SanitizeAppRuleDisplayName(parts[6]);
+    }
+    if (parts.size() >= 8) {
+        r.appId = NormalizeAppRuleAppId(parts[7]);
+    }
+    const int trig = _wtoi(parts[2].c_str());
+    r.trigger = (trig == static_cast<int>(AppRuleTrigger::ForegroundAlways))
+        ? AppRuleTrigger::ForegroundAlways
+        : AppRuleTrigger::ForegroundMaximized;
+    const int act = _wtoi(parts[3].c_str());
+    r.action = (act == static_cast<int>(AppRuleAction::FixedBrightness))
+        ? AppRuleAction::FixedBrightness
+        : AppRuleAction::Bypass100;
+    r.brightnessPercent = std::clamp(_wtoi(parts[4].c_str()), kMinAppRuleBrightnessPercent, kHardMaxGainPercent);
+    outRule = std::move(r);
+    return true;
+}
+
+std::wstring FormatAppRuleLine(const AppRule& rule) {
+    wchar_t headBuf[256]{};
+    std::swprintf(
+        headBuf,
+        ARRAYSIZE(headBuf),
+        L"%d|%ls|%d|%d|%d",
+        rule.enabled ? 1 : 0,
+        rule.processName.c_str(),
+        static_cast<int>(rule.trigger),
+        static_cast<int>(rule.action),
+        std::clamp(rule.brightnessPercent, kMinAppRuleBrightnessPercent, kHardMaxGainPercent)
+    );
+    std::wstring line(headBuf);
+    const std::wstring cleanPath = SanitizeAppRuleExePath(rule.exePath);
+    const std::wstring cleanDisp = SanitizeAppRuleDisplayName(rule.displayName);
+    const std::wstring cleanId = NormalizeAppRuleAppId(rule.appId);
+    if (!cleanPath.empty() || !cleanDisp.empty() || !cleanId.empty()) {
+        line.push_back(L'|');
+        line += cleanPath;
+        if (!cleanDisp.empty() || !cleanId.empty()) {
+            line.push_back(L'|');
+            line += cleanDisp;
+            if (!cleanId.empty()) {
+                line.push_back(L'|');
+                line += cleanId;
+            }
+        }
+    }
+    return line;
+}
+
 bool EqualsConfig(const AppConfig& a, const AppConfig& b) {
     if (a.gainPercent != b.gainPercent ||
         a.enabled != b.enabled ||
@@ -190,6 +298,8 @@ bool EqualsConfig(const AppConfig& a, const AppConfig& b) {
         a.smoothTransition != b.smoothTransition ||
         a.fullscreenBypass != b.fullscreenBypass ||
         a.trayIconStyle != b.trayIconStyle ||
+        a.appRulesEnabled != b.appRulesEnabled ||
+        a.appRules.size() != b.appRules.size() ||
         a.autoNd.enabled != b.autoNd.enabled ||
         a.autoNd.learnFromWheel != b.autoNd.learnFromWheel ||
         a.autoNd.learnTimeOfDay != b.autoNd.learnTimeOfDay ||
@@ -200,6 +310,20 @@ bool EqualsConfig(const AppConfig& a, const AppConfig& b) {
         a.autoNd.startMinutes != b.autoNd.startMinutes ||
         a.autoNd.endMinutes != b.autoNd.endMinutes) {
         return false;
+    }
+    for (size_t i = 0; i < a.appRules.size(); ++i) {
+        const AppRule& ra = a.appRules[i];
+        const AppRule& rb = b.appRules[i];
+        if (ra.processName != rb.processName ||
+            ra.appId != rb.appId ||
+            ra.displayName != rb.displayName ||
+            ra.exePath != rb.exePath ||
+            ra.trigger != rb.trigger ||
+            ra.action != rb.action ||
+            ra.brightnessPercent != rb.brightnessPercent ||
+            ra.enabled != rb.enabled) {
+            return false;
+        }
     }
     for (size_t i = 0; i < kAutoNdTimeSlotCount; ++i) {
         if (std::fabs(a.autoNd.timeOffsets[i] - b.autoNd.timeOffsets[i]) >= 0.05) {
@@ -226,6 +350,45 @@ AppConfig SanitizeConfig(const AppConfig& input) {
     safe.lastNonFullGainPercent = std::clamp(safe.lastNonFullGainPercent, safe.minGainPercent, maxToggle);
     safe.stepPercent = std::clamp(safe.stepPercent, 1, 25);
     safe.trayIconStyle = SanitizeTrayIconStyle(safe.trayIconStyle);
+
+    // アプリ別ルールの正規化・重複排除・件数上限適用
+    std::vector<AppRule> cleanRules;
+    cleanRules.reserve((std::min)(safe.appRules.size(), kMaxAppRules));
+    for (const AppRule& rawRule : safe.appRules) {
+        if (cleanRules.size() >= kMaxAppRules) {
+            break;
+        }
+        const std::wstring norm = NormalizeAppRuleProcessName(rawRule.processName);
+        if (norm.empty()) {
+            continue;
+        }
+        const std::wstring normId = NormalizeAppRuleAppId(rawRule.appId);
+        const std::wstring cleanDisp = SanitizeAppRuleDisplayName(rawRule.displayName);
+        bool dup = false;
+        for (const AppRule& existing : cleanRules) {
+            if (existing.processName == norm && existing.appId == normId) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        AppRule r = rawRule;
+        r.processName = norm;
+        r.appId = normId;
+        r.displayName = cleanDisp;
+        r.exePath = SanitizeAppRuleExePath(r.exePath);
+        r.trigger = (r.trigger == AppRuleTrigger::ForegroundAlways)
+            ? AppRuleTrigger::ForegroundAlways
+            : AppRuleTrigger::ForegroundMaximized;
+        r.action = (r.action == AppRuleAction::FixedBrightness)
+            ? AppRuleAction::FixedBrightness
+            : AppRuleAction::Bypass100;
+        r.brightnessPercent = std::clamp(r.brightnessPercent, kMinAppRuleBrightnessPercent, kHardMaxGainPercent);
+        cleanRules.push_back(std::move(r));
+    }
+    safe.appRules = std::move(cleanRules);
 
     safe.autoNd.targetApl = std::clamp(safe.autoNd.targetApl, kMinAutoNdTargetApl, kMaxAutoNdTargetApl);
     safe.autoNd.learnedCount = (std::max)(0, safe.autoNd.learnedCount);
@@ -355,6 +518,69 @@ bool CanWriteFileAt(const std::wstring& filePath) {
 
 } // namespace
 
+std::wstring NormalizeAppRuleProcessName(const std::wstring& raw) {
+    size_t start = 0;
+    size_t end = raw.size();
+    while (start < end && (raw[start] == L' ' || raw[start] == L'\t' || raw[start] == L'"')) {
+        ++start;
+    }
+    while (end > start && (raw[end - 1] == L' ' || raw[end - 1] == L'\t' || raw[end - 1] == L'"')) {
+        --end;
+    }
+    if (start >= end) {
+        return {};
+    }
+    std::wstring s = raw.substr(start, end - start);
+    const size_t slashPos = s.find_last_of(L"\\/");
+    if (slashPos != std::wstring::npos) {
+        s = s.substr(slashPos + 1);
+    }
+    std::wstring out;
+    out.reserve(s.size());
+    for (wchar_t ch : s) {
+        if (ch < 0x20 || ch == L'|' || ch == L'\r' || ch == L'\n') {
+            continue;
+        }
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+        out.push_back(ch);
+        if (out.size() >= 120) {
+            break;
+        }
+    }
+    return out;
+}
+
+std::wstring SanitizeAppRuleDisplayName(const std::wstring& raw) {
+    std::wstring cleaned;
+    cleaned.reserve((std::min)(raw.size(), static_cast<size_t>(120)));
+    for (wchar_t ch : raw) {
+        // 制御文字・INI 区切り文字・Zero-Width Space / BOM を除去
+        if (ch < 0x20 || ch == L'|' || ch == 0x200B || ch == 0xFEFF) {
+            continue;
+        }
+        cleaned.push_back(ch);
+        if (cleaned.size() >= 120) {
+            break;
+        }
+    }
+    size_t start = 0;
+    size_t end = cleaned.size();
+    while (start < end && (cleaned[start] == L' ' || cleaned[start] == L'\t')) {
+        ++start;
+    }
+    while (end > start && (cleaned[end - 1] == L' ' || cleaned[end - 1] == L'\t')) {
+        --end;
+    }
+    return cleaned.substr(start, end - start);
+}
+
+std::wstring NormalizeAppRuleAppId(const std::wstring& raw) {
+    std::wstring cleaned = SanitizeAppRuleDisplayName(raw);
+    return ToLowerAsciiForKey(cleaned);
+}
+
 std::wstring GetExecutablePath() {
     std::vector<wchar_t> buffer(MAX_PATH, L'\0');
     while (true) {
@@ -425,6 +651,12 @@ AppConfig LoadConfig() {
     );
     wchar_t trayStyleBuf[32]{};
     GetPrivateProfileStringW(kIniSection, kIniKeyTrayIconStyle, L"original", trayStyleBuf, ARRAYSIZE(trayStyleBuf), path.c_str());
+    const int appRulesEnabled = static_cast<int>(
+        GetPrivateProfileIntW(kIniSection, kIniKeyAppRulesEnabled, 1, path.c_str())
+    );
+    const int appRulesCount = static_cast<int>(
+        GetPrivateProfileIntW(kIniSectionAppRules, kIniKeyAppRulesCount, 0, path.c_str())
+    );
     const int autoNdEnabled = static_cast<int>(
         GetPrivateProfileIntW(kIniSection, kIniKeyAutoNdEnabled, 0, path.c_str())
     );
@@ -464,6 +696,19 @@ AppConfig LoadConfig() {
     config.smoothTransition = (smooth != 0);
     config.fullscreenBypass = (fullscreenBypass != 0);
     config.trayIconStyle = ParseTrayIconStyle(trayStyleBuf);
+    config.appRulesEnabled = (appRulesEnabled != 0);
+    config.appRules.clear();
+    const int safeRuleCount = std::clamp(appRulesCount, 0, static_cast<int>(kMaxAppRules));
+    for (int i = 0; i < safeRuleCount; ++i) {
+        wchar_t keyBuf[32]{};
+        std::swprintf(keyBuf, ARRAYSIZE(keyBuf), L"Rule%d", i);
+        wchar_t lineBuf[1024]{};
+        GetPrivateProfileStringW(kIniSectionAppRules, keyBuf, L"", lineBuf, ARRAYSIZE(lineBuf), path.c_str());
+        AppRule parsed;
+        if (ParseAppRuleLine(lineBuf, parsed)) {
+            config.appRules.push_back(std::move(parsed));
+        }
+    }
 
     config.autoNd.enabled = (autoNdEnabled != 0);
     config.autoNd.learnFromWheel = (autoNdLearn != 0);
@@ -508,6 +753,16 @@ bool SaveConfig(const AppConfig& config, bool forceWrite) {
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeySmooth, safe.smoothTransition ? L"1" : L"0", path.c_str()) != FALSE);
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyFullscreenBypass, safe.fullscreenBypass ? L"1" : L"0", path.c_str()) != FALSE);
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyTrayIconStyle, FormatTrayIconStyle(safe.trayIconStyle), path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAppRulesEnabled, safe.appRulesEnabled ? L"1" : L"0", path.c_str()) != FALSE);
+    // 旧ルール残存を防ぐため [AppRules] セクションをクリアしてから書き直す
+    WritePrivateProfileStringW(kIniSectionAppRules, nullptr, nullptr, path.c_str());
+    ok &= (WritePrivateProfileStringW(kIniSectionAppRules, kIniKeyAppRulesCount, std::to_wstring(safe.appRules.size()).c_str(), path.c_str()) != FALSE);
+    for (size_t i = 0; i < safe.appRules.size(); ++i) {
+        wchar_t keyBuf[32]{};
+        std::swprintf(keyBuf, ARRAYSIZE(keyBuf), L"Rule%zu", i);
+        const std::wstring line = FormatAppRuleLine(safe.appRules[i]);
+        ok &= (WritePrivateProfileStringW(kIniSectionAppRules, keyBuf, line.c_str(), path.c_str()) != FALSE);
+    }
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdEnabled, safe.autoNd.enabled ? L"1" : L"0", path.c_str()) != FALSE);
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdLearn, safe.autoNd.learnFromWheel ? L"1" : L"0", path.c_str()) != FALSE);
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdLearnTime, safe.autoNd.learnTimeOfDay ? L"1" : L"0", path.c_str()) != FALSE);

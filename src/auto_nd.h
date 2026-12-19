@@ -4,6 +4,8 @@
 
 #include <array>
 #include <memory>
+#include <string>
+#include <vector>
 
 // Windows Graphics Capture (WGC・Windows 11 枠なしモード) を用いた学習型オート ND
 // ・DXGI Desktop Duplication を使わないため、Netflix 等の HDR/DRM 再生・全画面往復でも暗転しない
@@ -42,6 +44,7 @@ enum class AutoNdLiveState {
     PausedByDimmerOff,
     PausedByReset,
     PausedByFullscreen,
+    PausedByAppRule,
     Running,
 };
 
@@ -81,6 +84,39 @@ bool IsForegroundWindowFullscreen(HWND* outHwnd = nullptr);
 
 // 最前面ウィンドウのアプリ自身が音声を出力中か WASAPI で判定する（Chrome 等の子プロセス対応）
 bool IsForegroundAppPlayingAudio(HWND fgHwnd);
+
+// 最前面ウィンドウのアプリ情報（アプリ別ルール判定用・HWND キャッシュ付き）
+struct ForegroundAppInfo {
+    HWND hwnd = nullptr;
+    DWORD pid = 0;
+    std::wstring processNameLower;
+    std::wstring appIdLower; // PWA / Store アプリ識別用 AppUserModelID（通常アプリは空）
+    bool isMaximizedOrFullscreen = false;
+};
+bool QueryForegroundAppInfo(ForegroundAppInfo& outInfo);
+bool QueryAppInfoForWindow(HWND targetHwnd, ForegroundAppInfo& outInfo);
+
+// 現在起動中のトップレベル可視ウィンドウのアプリ情報（通常アプリおよび Edge/Chrome PWA / Store アプリに対応）
+struct RunningAppEntry {
+    std::wstring processNameLower;
+    std::wstring appIdLower;       // PWA / Store アプリの AppUserModelID（通常アプリは空）
+    std::wstring suggestedDisplay; // 初期表示名（例: Prime Video / Netflix、通常アプリは空）
+    std::wstring displayLabel;     // ドロップダウン表示名（例: Prime Video (msedge.exe) / chrome.exe）
+    std::wstring exePath;
+    HWND sampleHwnd = nullptr;
+};
+
+// 現在起動中のトップレベル可視ウィンドウのアプリ一覧を昇順・重複なしで取得する
+std::vector<RunningAppEntry> EnumerateRunningWindowApps();
+
+// プロセス名（小文字）に一致する起動中アプリの実行ファイルパスを検索する
+std::wstring FindRunningAppExecutablePath(const std::wstring& processNameLower);
+
+// プロセス名および任意の AppUserModelID に一致する起動中ウィンドウの HWND を検索する
+HWND FindRunningAppWindow(const std::wstring& processNameLower, const std::wstring& appIdLower);
+
+// 指定ウィンドウ固有のスモールアイコンを独立したコピーとして取得する（呼び出し側で DestroyIcon 必須）
+HICON ExtractWindowSmallIconCopy(HWND hwnd);
 
 class AutoNdController {
 public:

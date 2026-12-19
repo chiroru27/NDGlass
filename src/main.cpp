@@ -11,6 +11,7 @@
 #include <gdiplus.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cwctype>
 #include <string>
@@ -39,6 +40,8 @@ constexpr UINT_PTR kAutoNdTimerId = 4;
 constexpr UINT kAutoNdTimerIntervalMs = 400;
 constexpr UINT_PTR kFullscreenBypassTimerId = 5;
 constexpr UINT kFullscreenBypassIntervalMs = 500;
+constexpr UINT_PTR kAppRuleTimerId = 6;
+constexpr UINT kAppRuleIntervalMs = 500;
 
 // 既存インスタンス制御・タッチパッド通知用のプライベートメッセージ
 constexpr UINT WM_APP_TRAY_TOUCHPAD_WHEEL = WM_APP + 3;
@@ -70,6 +73,10 @@ struct AppState {
     bool animTimerActive = false;
     bool autoNdTimerActive = false;
     bool fullscreenTimerActive = false;
+    bool appRuleTimerActive = false;
+    std::wstring activeAppRuleName;
+    HWND activeAppRuleHwnd = nullptr;
+    HWND suppressedAppRuleHwnd = nullptr;
     bool pendingSingleClick = false;
     bool suppressNextLButtonUp = false;
     bool cleanedUp = false;
@@ -168,6 +175,153 @@ void SyncFullscreenBypassTimer(HWND hwnd) {
     }
 }
 
+void SyncTrayVisual();
+
+// アプリ別ルールが 1 件以上有効なときだけ 500ms 監視タイマーを稼働する
+void SyncAppRuleTimer(HWND hwnd) {
+    if (g_app == nullptr) {
+        return;
+    }
+    bool hasEnabledRule = false;
+    if (g_app->config.appRulesEnabled) {
+        for (const auto& r : g_app->config.appRules) {
+            if (r.enabled && !r.processName.empty()) {
+                hasEnabledRule = true;
+                break;
+            }
+        }
+    }
+
+    if (hasEnabledRule) {
+        if (!g_app->appRuleTimerActive) {
+            SetTimer(hwnd, kAppRuleTimerId, kAppRuleIntervalMs, nullptr);
+            g_app->appRuleTimerActive = true;
+        }
+    } else {
+        if (g_app->appRuleTimerActive) {
+            KillTimer(hwnd, kAppRuleTimerId);
+            g_app->appRuleTimerActive = false;
+        }
+        g_app->activeAppRuleName.clear();
+        g_app->activeAppRuleHwnd = nullptr;
+        g_app->suppressedAppRuleHwnd = nullptr;
+        if (g_app->dimmer.IsAppRuleOverridden()) {
+            g_app->dimmer.ClearAppRuleOverride(320.0);
+            SyncAnimationTimer(hwnd);
+            SyncTrayVisual();
+        }
+    }
+}
+
+// 指定ウィンドウに対してアプリ別ルールを評価・適用する
+void EvaluateAppRulesForWindow(HWND hwnd, HWND targetHwnd) {
+    if (g_app == nullptr || g_app->settingsWindow.IsConfirming()) {
+        return;
+    }
+    if (!g_app->dimmer.IsEnabled() || g_app->dimmer.IsTemporaryBypassed()) {
+        return;
+    }
+
+    ndglass::ForegroundAppInfo info;
+    const bool hasFg = ndglass::QueryAppInfoForWindow(targetHwnd, info);
+
+    const ndglass::AppRule* matchedRule = nullptr;
+    if (hasFg && g_app->config.appRulesEnabled) {
+        // 1. AppUserModelID 指定の具体的なルール（PWA / Store アプリ）を最優先で厳密一致判定
+        if (!info.appIdLower.empty()) {
+            for (const auto& rule : g_app->config.appRules) {
+                if (!rule.enabled || rule.appId.empty() || rule.appId != info.appIdLower) {
+                    continue;
+                }
+                const bool trigOk = (rule.trigger == ndglass::AppRuleTrigger::ForegroundAlways) ||
+                    info.isMaximizedOrFullscreen;
+                if (trigOk) {
+                    matchedRule = &rule;
+                    break;
+                }
+            }
+        }
+        // 2. 独立 PWA / Store アプリでなければ、プロセス名一致の通常ルールを評価する
+        if (matchedRule == nullptr && info.appIdLower.empty()) {
+            for (const auto& rule : g_app->config.appRules) {
+                if (!rule.enabled || !rule.appId.empty() || rule.processName != info.processNameLower) {
+                    continue;
+                }
+                const bool trigOk = (rule.trigger == ndglass::AppRuleTrigger::ForegroundAlways) ||
+                    info.isMaximizedOrFullscreen;
+                if (trigOk) {
+                    matchedRule = &rule;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 手動操作で一時抑制されたウィンドウから離れた、または条件を外れたら抑制を解除
+    if (g_app->suppressedAppRuleHwnd != nullptr) {
+        if (!hasFg || info.hwnd != g_app->suppressedAppRuleHwnd || matchedRule == nullptr) {
+            g_app->suppressedAppRuleHwnd = nullptr;
+        } else {
+            return;
+        }
+    }
+
+    if (matchedRule != nullptr) {
+        const int targetPct = (matchedRule->action == ndglass::AppRuleAction::Bypass100)
+            ? ndglass::kHardMaxGainPercent
+            : matchedRule->brightnessPercent;
+        const std::wstring displayRuleName = matchedRule->displayName.empty()
+            ? matchedRule->processName
+            : matchedRule->displayName;
+        const bool nameChanged = (g_app->activeAppRuleName != displayRuleName);
+        g_app->activeAppRuleName = displayRuleName;
+        g_app->activeAppRuleHwnd = info.hwnd;
+
+        const int clampedTarget = (std::max)(g_app->dimmer.GetMinGainPercent(), (std::min)(targetPct, ndglass::kHardMaxGainPercent));
+        if (!g_app->dimmer.IsAppRuleOverridden() || g_app->dimmer.GetAppRuleOverridePercent() != clampedTarget) {
+            g_app->dimmer.SetAppRuleOverride(clampedTarget, 320.0);
+            SyncAnimationTimer(hwnd);
+            SyncTrayVisual();
+        } else if (nameChanged) {
+            SyncTrayVisual();
+        }
+    } else if (!g_app->activeAppRuleName.empty() || g_app->dimmer.IsAppRuleOverridden()) {
+        g_app->activeAppRuleName.clear();
+        g_app->activeAppRuleHwnd = nullptr;
+        g_app->dimmer.ClearAppRuleOverride(320.0);
+        SyncAnimationTimer(hwnd);
+        SyncTrayVisual();
+    }
+}
+
+// 最前面ウィンドウに対してアプリ別ルールを評価・適用する
+void EvaluateAppRulesTick(HWND hwnd) {
+    if (g_app == nullptr || g_app->settingsWindow.IsConfirming()) {
+        return;
+    }
+    // NDGlass 自身（設定画面・トレイメニュー）が前面のときは直前の状態を維持してチラつきを防ぐ
+    HWND rawFg = GetForegroundWindow();
+    if (rawFg != nullptr) {
+        DWORD fgPid = 0;
+        GetWindowThreadProcessId(rawFg, &fgPid);
+        if (fgPid == GetCurrentProcessId()) {
+            return;
+        }
+    }
+    EvaluateAppRulesForWindow(hwnd, rawFg);
+}
+
+void SuppressActiveAppRuleIfNeeded() {
+    if (g_app == nullptr) {
+        return;
+    }
+    if (g_app->dimmer.IsAppRuleOverridden() || !g_app->activeAppRuleName.empty()) {
+        g_app->suppressedAppRuleHwnd = g_app->activeAppRuleHwnd;
+        g_app->activeAppRuleName.clear();
+        g_app->activeAppRuleHwnd = nullptr;
+    }
+}
+
 // 現在の状態を AppConfig へ反映し、INI へ即時保存する
 void PersistConfigNow(HWND hwnd, bool forceWrite = false) {
     if (g_app == nullptr) {
@@ -204,7 +358,8 @@ void SyncTrayVisual() {
         g_app->dimmer.GetLastNonFullGainPercent(),
         g_app->autoNd.IsActivelyRunning(),
         g_app->dimmer.IsTemporaryBypassed(),
-        displayOverride
+        displayOverride,
+        g_app->activeAppRuleName
     );
 }
 
@@ -221,6 +376,7 @@ void ApplyWheelDelta(HWND hwnd, int delta) {
         if (g_app->dimmer.IsTemporaryBypassed()) {
             g_app->autoNd.SuppressFullscreenBypassForCurrentWindow();
         }
+        SuppressActiveAppRuleIfNeeded();
         const int prevGain = g_app->dimmer.GetWheelBaseGainPercent();
         g_app->dimmer.AdjustBySteps(steps, g_app->config.stepPercent);
         const int newGain = g_app->dimmer.GetEffectiveGainPercent();
@@ -250,8 +406,13 @@ void ReloadConfigFromDisk(HWND hwnd) {
     g_app->autoNd.ResetRuntimeLocks();
     g_app->autoNd.ApplySettings(g_app->config.autoNd);
     g_app->tray.SetStyle(g_app->config.trayIconStyle);
+    g_app->activeAppRuleName.clear();
+    g_app->activeAppRuleHwnd = nullptr;
+    g_app->suppressedAppRuleHwnd = nullptr;
     SyncAutoNdTimer(hwnd);
     SyncFullscreenBypassTimer(hwnd);
+    SyncAppRuleTimer(hwnd);
+    EvaluateAppRulesTick(hwnd);
     SyncAnimationTimer(hwnd);
     g_app->settingsWindow.SyncValues(
         g_app->dimmer.GetMinGainPercent(),
@@ -261,6 +422,8 @@ void ReloadConfigFromDisk(HWND hwnd) {
         g_app->config.fullscreenBypass,
         ndglass::IsAutoStartEnabled(),
         g_app->config.trayIconStyle,
+        g_app->config.appRulesEnabled,
+        g_app->config.appRules,
         g_app->autoNd.GetSettings()
     );
     SyncTrayVisual();
@@ -290,6 +453,9 @@ void OpenSettingsDialog(HWND mainHwnd) {
     callbacks.onCommitLimits = [mainHwnd](int minPercent, int maxPercent) {
         if (g_app != nullptr) {
             g_app->dimmer.SetLimits(minPercent, maxPercent, true);
+            if (g_app->activeAppRuleHwnd != nullptr) {
+                EvaluateAppRulesForWindow(mainHwnd, g_app->activeAppRuleHwnd);
+            }
             SyncAnimationTimer(mainHwnd);
             SyncTrayVisual();
             PersistConfigNow(mainHwnd);
@@ -325,6 +491,21 @@ void OpenSettingsDialog(HWND mainHwnd) {
         if (g_app != nullptr) {
             g_app->config.trayIconStyle = style;
             g_app->tray.SetStyle(style);
+            PersistConfigNow(mainHwnd);
+        }
+    };
+    callbacks.onCommitAppRules = [mainHwnd](bool enabled, const std::vector<ndglass::AppRule>& rules) {
+        if (g_app != nullptr) {
+            g_app->config.appRulesEnabled = enabled;
+            g_app->config.appRules = rules;
+            g_app->suppressedAppRuleHwnd = nullptr;
+            SyncAppRuleTimer(mainHwnd);
+            // 設定画面が最前面にある場合も、適用中だったウィンドウを対象に即時再評価・解除する
+            if (g_app->activeAppRuleHwnd != nullptr || g_app->dimmer.IsAppRuleOverridden()) {
+                EvaluateAppRulesForWindow(mainHwnd, g_app->activeAppRuleHwnd);
+            } else {
+                EvaluateAppRulesTick(mainHwnd);
+            }
             PersistConfigNow(mainHwnd);
         }
     };
@@ -374,6 +555,8 @@ void OpenSettingsDialog(HWND mainHwnd) {
             outState = ndglass::AutoNdLiveState::PausedByReset;
         } else if (g_app->dimmer.IsTemporaryBypassed()) {
             outState = ndglass::AutoNdLiveState::PausedByFullscreen;
+        } else if (g_app->dimmer.IsAppRuleOverridden()) {
+            outState = ndglass::AutoNdLiveState::PausedByAppRule;
         } else {
             outState = ndglass::AutoNdLiveState::Running;
         }
@@ -412,6 +595,8 @@ void OpenSettingsDialog(HWND mainHwnd) {
         g_app->config.fullscreenBypass,
         ndglass::IsAutoStartEnabled(),
         g_app->config.trayIconStyle,
+        g_app->config.appRulesEnabled,
+        g_app->config.appRules,
         g_app->autoNd.GetSettings(),
         std::move(callbacks)
     );
@@ -435,6 +620,10 @@ void CleanupApp(HWND hwnd) {
     if (g_app->fullscreenTimerActive) {
         KillTimer(hwnd, kFullscreenBypassTimerId);
         g_app->fullscreenTimerActive = false;
+    }
+    if (g_app->appRuleTimerActive) {
+        KillTimer(hwnd, kAppRuleTimerId);
+        g_app->appRuleTimerActive = false;
     }
     KillTimer(hwnd, kSingleClickTimerId);
     g_app->pendingSingleClick = false;
@@ -522,7 +711,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         g_app->config.autoNd.enabled,
                         g_app->autoNd.IsActivelyRunning(),
                         ndglass::IsAutoStartEnabled(),
-                        shiftHeld
+                        shiftHeld,
+                        g_app->activeAppRuleName
                     );
                     break;
                 }
@@ -544,6 +734,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
                 case ndglass::kMenuCmdReset:
                     g_app->settingsWindow.CancelPendingConfirm(true);
+                    SuppressActiveAppRuleIfNeeded();
                     g_app->dimmer.Reset(true);
                     g_app->autoNd.NotifyEmergencyReset();
                     SyncAnimationTimer(hwnd);
@@ -565,6 +756,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         g_app->config.fullscreenBypass,
                         ndglass::IsAutoStartEnabled(),
                         g_app->config.trayIconStyle,
+                        g_app->config.appRulesEnabled,
+                        g_app->config.appRules,
                         g_app->autoNd.GetSettings()
                     );
                     break;
@@ -581,6 +774,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         g_app->config.fullscreenBypass,
                         next,
                         g_app->config.trayIconStyle,
+                        g_app->config.appRulesEnabled,
+                        g_app->config.appRules,
                         g_app->autoNd.GetSettings()
                     );
                     break;
@@ -614,6 +809,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_APP_CMD_RESET:
             if (g_app != nullptr) {
                 g_app->settingsWindow.CancelPendingConfirm(true);
+                SuppressActiveAppRuleIfNeeded();
                 g_app->dimmer.Reset(false);
                 g_app->autoNd.NotifyEmergencyReset();
                 SyncAnimationTimer(hwnd);
@@ -637,6 +833,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // フェイルセーフ: 緊急解除ホットキー (Ctrl + Alt + Shift + 0) は常に即時 (0ms) 復帰
             if (wParam == ndglass::kHotkeyEmergencyResetMain || wParam == ndglass::kHotkeyEmergencyResetNumpad) {
                 g_app->settingsWindow.CancelPendingConfirm(true);
+                SuppressActiveAppRuleIfNeeded();
                 g_app->dimmer.Reset(false);
                 g_app->autoNd.NotifyEmergencyReset();
                 SyncAnimationTimer(hwnd);
@@ -669,6 +866,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         if (g_app->dimmer.IsTemporaryBypassed()) {
                             g_app->autoNd.SuppressFullscreenBypassForCurrentWindow();
                         }
+                        SuppressActiveAppRuleIfNeeded();
                         g_app->dimmer.ToggleEnabled();
                         g_app->autoNd.NotifyResumeFromManualToggle(g_app->dimmer.IsEnabled());
                         SyncAnimationTimer(hwnd);
@@ -682,7 +880,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     const ndglass::AutoNdTickResult res = g_app->autoNd.Tick(
                         prevEffectiveGain,
                         g_app->dimmer.IsEnabled(),
-                        g_app->dimmer.IsTemporaryBypassed(),
+                        g_app->dimmer.IsTemporaryBypassed() || g_app->dimmer.IsAppRuleOverridden(),
                         g_app->dimmer.GetMinGainPercent(),
                         g_app->dimmer.GetMaxGainPercent()
                     );
@@ -708,6 +906,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                 g_app->config.fullscreenBypass,
                                 ndglass::IsAutoStartEnabled(),
                                 g_app->config.trayIconStyle,
+                                g_app->config.appRulesEnabled,
+                                g_app->config.appRules,
                                 g_app->autoNd.GetSettings()
                             );
                         }
@@ -722,6 +922,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         SyncTrayVisual();
                     }
                 }
+            } else if (wParam == kAppRuleTimerId && g_app != nullptr) {
+                EvaluateAppRulesTick(hwnd);
             }
             return 0;
         }
@@ -936,6 +1138,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     app.autoNd.ApplySettings(app.config.autoNd);
     SyncAutoNdTimer(hwnd);
     SyncFullscreenBypassTimer(hwnd);
+    SyncAppRuleTimer(hwnd);
 
     // 3. タスクトレイアイコンを登録（起動アニメーション開始時は現在補間値から滑らかに追従）
     app.tray.SetStyle(app.config.trayIconStyle);

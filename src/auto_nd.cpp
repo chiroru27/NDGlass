@@ -9,7 +9,9 @@
 #include <dxgi1_2.h>
 #include <endpointvolume.h>
 #include <mmdeviceapi.h>
+#include <propsys.h>
 #include <roapi.h>
+#include <shobjidl.h>
 #include <winstring.h>
 #include <wrl/client.h>
 
@@ -111,8 +113,8 @@ void ApplyTimeOffsetDeltaAndRebalance(AutoNdSettings& s, int minuteOfDay, double
     RebalanceTimeOffsetsToBase(s);
 }
 
-// プロセス ID から実行ファイル名（小文字ベース名、例: chrome.exe）を取得する
-std::wstring GetProcessBaseName(DWORD pid) {
+// プロセス ID から実行ファイルフルパスを取得する
+std::wstring GetProcessFullPath(DWORD pid) {
     if (pid == 0) {
         return {};
     }
@@ -122,13 +124,22 @@ std::wstring GetProcessBaseName(DWORD pid) {
     }
     wchar_t pathBuf[MAX_PATH * 2]{};
     DWORD len = ARRAYSIZE(pathBuf);
-    std::wstring name;
+    std::wstring fullPath;
     if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &len) && len > 0) {
-        const wchar_t* slash = std::wcsrchr(pathBuf, L'\\');
-        name = (slash != nullptr) ? (slash + 1) : pathBuf;
+        fullPath.assign(pathBuf, len);
     }
     CloseHandle(hProc);
-    return name;
+    return fullPath;
+}
+
+// プロセス ID から実行ファイル名（ベース名、例: chrome.exe）を取得する
+std::wstring GetProcessBaseName(DWORD pid) {
+    const std::wstring fullPath = GetProcessFullPath(pid);
+    if (fullPath.empty()) {
+        return {};
+    }
+    const size_t slash = fullPath.find_last_of(L'\\');
+    return (slash != std::wstring::npos) ? fullPath.substr(slash + 1) : fullPath;
 }
 
 struct UwpChildSearch {
@@ -150,25 +161,37 @@ BOOL CALLBACK FindUwpChildProc(HWND child, LPARAM lParam) {
     return TRUE;
 }
 
-// ウィンドウの実アプリ実行ファイル名を取得（UWP の ApplicationFrameHost にも対応）
-std::wstring GetWindowAppBaseName(HWND hwnd) {
+// ウィンドウの実アプリ実行ファイルフルパスを取得（UWP の ApplicationFrameHost にも対応）
+std::wstring GetWindowAppFullPath(HWND hwnd) {
     if (hwnd == nullptr) {
         return {};
     }
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
-    std::wstring base = GetProcessBaseName(pid);
+    std::wstring fullPath = GetProcessFullPath(pid);
+    const size_t slash = fullPath.find_last_of(L'\\');
+    const std::wstring base = (slash != std::wstring::npos) ? fullPath.substr(slash + 1) : fullPath;
     if (_wcsicmp(base.c_str(), L"ApplicationFrameHost.exe") == 0) {
         UwpChildSearch search{ pid, 0 };
         EnumChildWindows(hwnd, FindUwpChildProc, reinterpret_cast<LPARAM>(&search));
         if (search.appPid != 0) {
-            const std::wstring childBase = GetProcessBaseName(search.appPid);
-            if (!childBase.empty()) {
-                return childBase;
+            const std::wstring childPath = GetProcessFullPath(search.appPid);
+            if (!childPath.empty()) {
+                return childPath;
             }
         }
     }
-    return base;
+    return fullPath;
+}
+
+// ウィンドウの実アプリ実行ファイル名を取得（UWP の ApplicationFrameHost にも対応）
+std::wstring GetWindowAppBaseName(HWND hwnd) {
+    const std::wstring fullPath = GetWindowAppFullPath(hwnd);
+    if (fullPath.empty()) {
+        return {};
+    }
+    const size_t slash = fullPath.find_last_of(L'\\');
+    return (slash != std::wstring::npos) ? fullPath.substr(slash + 1) : fullPath;
 }
 
 bool CheckAudioSessionsForExe(IMMDeviceEnumerator* enumerator, const std::wstring& fgExe) {
@@ -325,6 +348,404 @@ bool IsForegroundAppPlayingAudio(HWND fgHwnd) {
     }
 
     return CheckAudioSessionsForExe(enumerator.Get(), fgExe);
+}
+
+namespace {
+
+bool IsShellOrDesktopWindow(HWND hwnd) {
+    if (hwnd == nullptr || hwnd == GetDesktopWindow() || hwnd == GetShellWindow()) {
+        return true;
+    }
+    wchar_t cls[128]{};
+    if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) > 0) {
+        if (_wcsicmp(cls, L"Progman") == 0 ||
+            _wcsicmp(cls, L"WorkerW") == 0 ||
+            _wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
+            _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+            _wcsicmp(cls, L"NotifyIconOverflowWindow") == 0 ||
+            _wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// エクスプローラーの通常フォルダウィンドウ（CabinetWClass）のみを許可し、デスクトップやシェル UI への誤反応を防ぐ
+bool IsExplorerFolderWindow(HWND hwnd) {
+    if (hwnd == nullptr) {
+        return false;
+    }
+    wchar_t cls[64]{};
+    return (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) > 0) &&
+           (_wcsicmp(cls, L"CabinetWClass") == 0);
+}
+
+std::wstring ToLowerAsciiCopy(const std::wstring& s) {
+    std::wstring out = s;
+    for (wchar_t& ch : out) {
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+    }
+    return out;
+}
+
+std::wstring CleanWindowTitle(const std::wstring& raw) {
+    std::wstring cleaned;
+    cleaned.reserve(raw.size());
+    for (wchar_t ch : raw) {
+        if (ch < 0x20 || ch == L'|' || ch == 0x200B || ch == 0xFEFF) {
+            continue;
+        }
+        cleaned.push_back(ch);
+    }
+    size_t start = 0;
+    size_t end = cleaned.size();
+    while (start < end && (cleaned[start] == L' ' || cleaned[start] == L'\t')) {
+        ++start;
+    }
+    while (end > start && (cleaned[end - 1] == L' ' || cleaned[end - 1] == L'\t')) {
+        --end;
+    }
+    return cleaned.substr(start, end - start);
+}
+
+std::wstring ReadWindowCleanTitle(HWND hwnd) {
+    if (hwnd == nullptr) {
+        return {};
+    }
+    wchar_t buf[512]{};
+    const int len = GetWindowTextW(hwnd, buf, ARRAYSIZE(buf));
+    if (len <= 0) {
+        return {};
+    }
+    return CleanWindowTitle(std::wstring(buf, static_cast<size_t>(len)));
+}
+
+// ウィンドウに紐づく AppUserModelID（PKEY_AppUserModel_ID）を小文字で取得する
+std::wstring GetWindowAppUserModelIdLower(HWND hwnd) {
+    if (hwnd == nullptr) {
+        return {};
+    }
+    // PKEY_AppUserModel_ID = {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, 5
+    static constexpr PROPERTYKEY kPkeyAppUserModelId = {
+        { 0x9F4C2855, 0x9F79, 0x4B39, { 0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3 } },
+        5
+    };
+    ComPtr<IPropertyStore> store;
+    if (FAILED(SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(&store))) || !store) {
+        return {};
+    }
+    PROPVARIANT pv;
+    PropVariantInit(&pv);
+    std::wstring result;
+    if (SUCCEEDED(store->GetValue(kPkeyAppUserModelId, &pv))) {
+        if (pv.vt == VT_LPWSTR && pv.pwszVal != nullptr) {
+            result = ToLowerAsciiCopy(CleanWindowTitle(pv.pwszVal));
+        }
+        PropVariantClear(&pv);
+    }
+    return result;
+}
+
+// Store / MSIX アプリや Edge・Chrome の独立 PWA 固有の AppUserModelID か判定する
+bool IsDedicatedWebOrStoreAppId(const std::wstring& lowerAumid) {
+    if (lowerAumid.empty()) {
+        return false;
+    }
+    return (lowerAumid.find(L'!') != std::wstring::npos) ||
+           (lowerAumid.find(L"_crx_") != std::wstring::npos);
+}
+
+// 長い説明付き PWA タイトル（例: "Prime Video：映画、TV番組..."）から簡潔な初期表示名を抽出する
+std::wstring DeriveFriendlyAppName(const std::wstring& cleanTitle) {
+    std::wstring s = cleanTitle;
+    const size_t jpColon = s.find(L'\uFF1A'); // 全角コロン '：'
+    if (jpColon >= 2 && jpColon != std::wstring::npos) {
+        s = s.substr(0, jpColon);
+    } else {
+        const size_t asciiColon = s.find(L": ");
+        if (asciiColon >= 2 && asciiColon != std::wstring::npos) {
+            s = s.substr(0, asciiColon);
+        }
+    }
+    s = CleanWindowTitle(s);
+    if (s.size() > 40) {
+        s.resize(40);
+    }
+    return s;
+}
+
+} // namespace
+
+bool QueryAppInfoForWindow(HWND targetHwnd, ForegroundAppInfo& outInfo) {
+    outInfo = ForegroundAppInfo{};
+    HWND fg = targetHwnd;
+    if (fg == nullptr || !IsWindow(fg) || !IsWindowVisible(fg) || IsIconic(fg) || IsShellOrDesktopWindow(fg)) {
+        return false;
+    }
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (pid == 0 || pid == GetCurrentProcessId()) {
+        return false;
+    }
+
+    // 同一ウィンドウ滞在中（500ms 周期）はプロセス名と AppUserModelID をキャッシュして負荷を抑える
+    static HWND cachedHwnd = nullptr;
+    static DWORD cachedPid = 0;
+    static std::wstring cachedLowerName;
+    static std::wstring cachedLowerAppId;
+
+    std::wstring lowerName;
+    std::wstring lowerAppId;
+    if (fg == cachedHwnd && pid == cachedPid && !cachedLowerName.empty()) {
+        lowerName = cachedLowerName;
+        lowerAppId = cachedLowerAppId;
+    } else {
+        lowerName = ToLowerAsciiCopy(GetWindowAppBaseName(fg));
+        const std::wstring rawAumid = GetWindowAppUserModelIdLower(fg);
+        lowerAppId = IsDedicatedWebOrStoreAppId(rawAumid) ? rawAumid : L"";
+        cachedHwnd = fg;
+        cachedPid = pid;
+        cachedLowerName = lowerName;
+        cachedLowerAppId = lowerAppId;
+    }
+    if (lowerName.empty()) {
+        return false;
+    }
+    if (lowerName == L"explorer.exe" && !IsExplorerFolderWindow(fg)) {
+        return false;
+    }
+
+    bool isMaxOrFs = (IsZoomed(fg) != FALSE);
+    if (!isMaxOrFs) {
+        HMONITOR hMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        RECT rc{};
+        if (hMon != nullptr && GetMonitorInfoW(hMon, &mi) && GetWindowRect(fg, &rc)) {
+            const bool coversMonitor =
+                (rc.left <= mi.rcMonitor.left + 1 &&
+                 rc.top <= mi.rcMonitor.top + 1 &&
+                 rc.right >= mi.rcMonitor.right - 1 &&
+                 rc.bottom >= mi.rcMonitor.bottom - 1);
+            const bool coversWorkArea =
+                (rc.left <= mi.rcWork.left + 2 &&
+                 rc.top <= mi.rcWork.top + 2 &&
+                 rc.right >= mi.rcWork.right - 2 &&
+                 rc.bottom >= mi.rcWork.bottom - 2);
+            isMaxOrFs = (coversMonitor || coversWorkArea);
+        }
+    }
+
+    outInfo.hwnd = fg;
+    outInfo.pid = pid;
+    outInfo.processNameLower = std::move(lowerName);
+    outInfo.appIdLower = std::move(lowerAppId);
+    outInfo.isMaximizedOrFullscreen = isMaxOrFs;
+    return true;
+}
+
+bool QueryForegroundAppInfo(ForegroundAppInfo& outInfo) {
+    return QueryAppInfoForWindow(GetForegroundWindow(), outInfo);
+}
+
+std::vector<RunningAppEntry> EnumerateRunningWindowApps() {
+    struct EnumCtx {
+        DWORD selfPid = 0;
+        std::vector<RunningAppEntry> entries;
+    };
+    EnumCtx ctx{ GetCurrentProcessId(), {} };
+
+    EnumWindows(
+        [](HWND hwnd, LPARAM lParam) -> BOOL {
+            auto* c = reinterpret_cast<EnumCtx*>(lParam);
+            if (c == nullptr || !IsWindowVisible(hwnd) || IsShellOrDesktopWindow(hwnd)) {
+                return TRUE;
+            }
+            // 所有者付き補助ウィンドウやタイトルなし非表示ツールウィンドウを除外
+            if (GetWindow(hwnd, GW_OWNER) != nullptr) {
+                return TRUE;
+            }
+            const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if ((exStyle & WS_EX_TOOLWINDOW) != 0) {
+                return TRUE;
+            }
+            const std::wstring cleanTitle = ReadWindowCleanTitle(hwnd);
+            if (cleanTitle.empty()) {
+                return TRUE;
+            }
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid == 0 || pid == c->selfPid) {
+                return TRUE;
+            }
+            const std::wstring fullPath = GetWindowAppFullPath(hwnd);
+            if (fullPath.empty()) {
+                return TRUE;
+            }
+            const size_t slash = fullPath.find_last_of(L'\\');
+            const std::wstring lower = ToLowerAsciiCopy((slash != std::wstring::npos) ? fullPath.substr(slash + 1) : fullPath);
+            if (lower.empty() || lower == L"applicationframehost.exe") {
+                return TRUE;
+            }
+            if (lower == L"explorer.exe" && !IsExplorerFolderWindow(hwnd)) {
+                return TRUE;
+            }
+
+            // Store / MSIX アプリおよび Edge・Chrome の独立 PWA は AppUserModelID で厳密に別エントリとして列挙
+            const std::wstring rawAumid = GetWindowAppUserModelIdLower(hwnd);
+            if (IsDedicatedWebOrStoreAppId(rawAumid)) {
+                const std::wstring friendly = DeriveFriendlyAppName(cleanTitle);
+                const std::wstring label = friendly.empty() ? lower : (friendly + L" (" + lower + L")");
+                c->entries.push_back(RunningAppEntry{ lower, rawAumid, friendly, label, fullPath, hwnd });
+            } else {
+                c->entries.push_back(RunningAppEntry{ lower, L"", L"", lower, fullPath, hwnd });
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx)
+    );
+
+    // 先に (processName, appId) でソートして確実に重複排除してから、表示名順へ並べ替える
+    std::sort(
+        ctx.entries.begin(),
+        ctx.entries.end(),
+        [](const RunningAppEntry& a, const RunningAppEntry& b) {
+            if (a.processNameLower != b.processNameLower) {
+                return a.processNameLower < b.processNameLower;
+            }
+            if (a.appIdLower != b.appIdLower) {
+                return a.appIdLower < b.appIdLower;
+            }
+            return ToLowerAsciiCopy(a.displayLabel) < ToLowerAsciiCopy(b.displayLabel);
+        }
+    );
+    ctx.entries.erase(
+        std::unique(
+            ctx.entries.begin(),
+            ctx.entries.end(),
+            [](const RunningAppEntry& a, const RunningAppEntry& b) {
+                return a.processNameLower == b.processNameLower &&
+                       a.appIdLower == b.appIdLower;
+            }
+        ),
+        ctx.entries.end()
+    );
+    std::sort(
+        ctx.entries.begin(),
+        ctx.entries.end(),
+        [](const RunningAppEntry& a, const RunningAppEntry& b) {
+            return ToLowerAsciiCopy(a.displayLabel) < ToLowerAsciiCopy(b.displayLabel);
+        }
+    );
+    return ctx.entries;
+}
+
+std::wstring FindRunningAppExecutablePath(const std::wstring& processNameLower) {
+    if (processNameLower.empty()) {
+        return {};
+    }
+    struct FindCtx {
+        const std::wstring* target;
+        std::wstring foundPath;
+    };
+    FindCtx ctx{ &processNameLower, {} };
+
+    EnumWindows(
+        [](HWND hwnd, LPARAM lParam) -> BOOL {
+            auto* c = reinterpret_cast<FindCtx*>(lParam);
+            if (c == nullptr || !IsWindowVisible(hwnd)) {
+                return TRUE;
+            }
+            const std::wstring fullPath = GetWindowAppFullPath(hwnd);
+            if (fullPath.empty()) {
+                return TRUE;
+            }
+            const size_t slash = fullPath.find_last_of(L'\\');
+            const std::wstring lower = ToLowerAsciiCopy((slash != std::wstring::npos) ? fullPath.substr(slash + 1) : fullPath);
+            if (lower == *(c->target)) {
+                c->foundPath = fullPath;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx)
+    );
+    return ctx.foundPath;
+}
+
+HWND FindRunningAppWindow(const std::wstring& processNameLower, const std::wstring& appIdLower) {
+    if (processNameLower.empty() && appIdLower.empty()) {
+        return nullptr;
+    }
+    struct FindWinCtx {
+        const std::wstring* proc;
+        const std::wstring* appId;
+        HWND foundHwnd = nullptr;
+    };
+    FindWinCtx ctx{ &processNameLower, &appIdLower, nullptr };
+
+    EnumWindows(
+        [](HWND hwnd, LPARAM lParam) -> BOOL {
+            auto* c = reinterpret_cast<FindWinCtx*>(lParam);
+            if (c == nullptr || !IsWindowVisible(hwnd) || IsShellOrDesktopWindow(hwnd)) {
+                return TRUE;
+            }
+            if (GetWindow(hwnd, GW_OWNER) != nullptr) {
+                return TRUE;
+            }
+            if (!c->appId->empty()) {
+                const std::wstring aumid = GetWindowAppUserModelIdLower(hwnd);
+                if (aumid != *(c->appId)) {
+                    return TRUE;
+                }
+                c->foundHwnd = hwnd;
+                return FALSE;
+            }
+            const std::wstring fullPath = GetWindowAppFullPath(hwnd);
+            if (fullPath.empty()) {
+                return TRUE;
+            }
+            const size_t slash = fullPath.find_last_of(L'\\');
+            const std::wstring lower = ToLowerAsciiCopy((slash != std::wstring::npos) ? fullPath.substr(slash + 1) : fullPath);
+            if (lower != *(c->proc)) {
+                return TRUE;
+            }
+            c->foundHwnd = hwnd;
+            return FALSE;
+        },
+        reinterpret_cast<LPARAM>(&ctx)
+    );
+    return ctx.foundHwnd;
+}
+
+HICON ExtractWindowSmallIconCopy(HWND hwnd) {
+    if (hwnd == nullptr || !IsWindow(hwnd)) {
+        return nullptr;
+    }
+    HICON hIcon = nullptr;
+    DWORD_PTR res = 0;
+    if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG, 60, &res) != 0 && res != 0) {
+        hIcon = reinterpret_cast<HICON>(res);
+    }
+    if (hIcon == nullptr && SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL, 0, SMTO_ABORTIFHUNG, 60, &res) != 0 && res != 0) {
+        hIcon = reinterpret_cast<HICON>(res);
+    }
+    if (hIcon == nullptr && SendMessageTimeoutW(hwnd, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG, 60, &res) != 0 && res != 0) {
+        hIcon = reinterpret_cast<HICON>(res);
+    }
+    if (hIcon == nullptr) {
+        hIcon = reinterpret_cast<HICON>(GetClassLongPtrW(hwnd, GCLP_HICONSM));
+    }
+    if (hIcon == nullptr) {
+        hIcon = reinterpret_cast<HICON>(GetClassLongPtrW(hwnd, GCLP_HICON));
+    }
+    if (hIcon == nullptr) {
+        return nullptr;
+    }
+    return CopyIcon(hIcon);
 }
 
 struct AutoNdController::AudioCache {
