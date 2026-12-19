@@ -2,6 +2,8 @@
 
 #include <windows.h>
 
+#include "config.h"
+
 // タスクトレイアイコンの動的描画・ツールチップ・コンテキストメニュー管理
 
 namespace ndglass {
@@ -57,6 +59,12 @@ public:
     // アニメーション中の円弧ゲージ専用軽量更新（約 35fps 上限・NIF_ICON のみ送信）
     void UpdateGaugeIconAnimated(float displayPercent, bool enabled);
 
+    // トレイアイコンのスタイルを変更し、表示中であれば即時再描画する
+    void SetStyle(TrayIconStyle style);
+
+    // システムテーマ変更時（WM_SETTINGCHANGE）にシステム連動スタイルを再描画する
+    void RefreshTheme();
+
     // 右クリック時のコンテキストメニューを表示する（Shift 押下時は上級者項目を追加）
     void ShowContextMenu(
         HWND hwnd,
@@ -71,7 +79,8 @@ public:
     );
 
 private:
-    HICON CreateGaugeIcon(float displayPercent, bool enabled) const;
+    HICON CreateGaugeIcon(float displayPercent, bool enabled, TrayIconStyle style, bool darkTaskbar) const;
+    void ForceRedrawIcon();
     void BuildTooltipText(
         wchar_t* buffer,
         size_t bufferCount,
@@ -95,6 +104,9 @@ private:
     bool lastFullscreenBypassed_ = false;
     float lastRenderedPercent_ = 100.0f;
     bool lastRenderedEnabled_ = true;
+    TrayIconStyle style_ = TrayIconStyle::Original;
+    TrayIconStyle lastRenderedStyle_ = TrayIconStyle::Original;
+    bool lastRenderedDarkTaskbar_ = true;
     ULONGLONG lastAnimIconTick_ = 0;
 };
 

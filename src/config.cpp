@@ -28,6 +28,7 @@ constexpr wchar_t kIniKeyMaxGain[] = L"MaxGainPercent";
 constexpr wchar_t kIniKeyStep[] = L"StepPercent";
 constexpr wchar_t kIniKeySmooth[] = L"SmoothTransition";
 constexpr wchar_t kIniKeyFullscreenBypass[] = L"FullscreenBypass";
+constexpr wchar_t kIniKeyTrayIconStyle[] = L"TrayIconStyle";
 constexpr wchar_t kIniKeyAutoNdEnabled[] = L"AutoNdEnabled";
 constexpr wchar_t kIniKeyAutoNdLearn[] = L"AutoNdLearnFromWheel";
 constexpr wchar_t kIniKeyAutoNdLearnTime[] = L"AutoNdLearnTimeOfDay";
@@ -43,6 +44,45 @@ constexpr wchar_t kStartupShortcutName[] = L"NDGlass.lnk";
 
 bool g_hasPersistedConfig = false;
 AppConfig g_lastPersistedConfig{};
+
+TrayIconStyle ParseTrayIconStyle(const wchar_t* text) {
+    if (text == nullptr || text[0] == L'\0') {
+        return TrayIconStyle::Original;
+    }
+    if (_wcsicmp(text, L"system") == 0 || _wcsicmp(text, L"1") == 0) {
+        return TrayIconStyle::System;
+    }
+    if (_wcsicmp(text, L"light") == 0 || _wcsicmp(text, L"2") == 0) {
+        return TrayIconStyle::Light;
+    }
+    if (_wcsicmp(text, L"dark") == 0 || _wcsicmp(text, L"3") == 0) {
+        return TrayIconStyle::Dark;
+    }
+    return TrayIconStyle::Original;
+}
+
+const wchar_t* FormatTrayIconStyle(TrayIconStyle style) {
+    switch (style) {
+        case TrayIconStyle::System: return L"system";
+        case TrayIconStyle::Light:  return L"light";
+        case TrayIconStyle::Dark:   return L"dark";
+        case TrayIconStyle::Original:
+        default:
+            return L"original";
+    }
+}
+
+TrayIconStyle SanitizeTrayIconStyle(TrayIconStyle style) {
+    switch (style) {
+        case TrayIconStyle::Original:
+        case TrayIconStyle::System:
+        case TrayIconStyle::Light:
+        case TrayIconStyle::Dark:
+            return style;
+        default:
+            return TrayIconStyle::Original;
+    }
+}
 
 double SanitizeOffsetValue(double v) {
     if (!std::isfinite(v)) {
@@ -149,6 +189,7 @@ bool EqualsConfig(const AppConfig& a, const AppConfig& b) {
         a.stepPercent != b.stepPercent ||
         a.smoothTransition != b.smoothTransition ||
         a.fullscreenBypass != b.fullscreenBypass ||
+        a.trayIconStyle != b.trayIconStyle ||
         a.autoNd.enabled != b.autoNd.enabled ||
         a.autoNd.learnFromWheel != b.autoNd.learnFromWheel ||
         a.autoNd.learnTimeOfDay != b.autoNd.learnTimeOfDay ||
@@ -184,6 +225,7 @@ AppConfig SanitizeConfig(const AppConfig& input) {
     const int maxToggle = ComputeMaxToggleGainPercent(safe.minGainPercent, safe.maxGainPercent);
     safe.lastNonFullGainPercent = std::clamp(safe.lastNonFullGainPercent, safe.minGainPercent, maxToggle);
     safe.stepPercent = std::clamp(safe.stepPercent, 1, 25);
+    safe.trayIconStyle = SanitizeTrayIconStyle(safe.trayIconStyle);
 
     safe.autoNd.targetApl = std::clamp(safe.autoNd.targetApl, kMinAutoNdTargetApl, kMaxAutoNdTargetApl);
     safe.autoNd.learnedCount = (std::max)(0, safe.autoNd.learnedCount);
@@ -381,6 +423,8 @@ AppConfig LoadConfig() {
     const int fullscreenBypass = static_cast<int>(
         GetPrivateProfileIntW(kIniSection, kIniKeyFullscreenBypass, 0, path.c_str())
     );
+    wchar_t trayStyleBuf[32]{};
+    GetPrivateProfileStringW(kIniSection, kIniKeyTrayIconStyle, L"original", trayStyleBuf, ARRAYSIZE(trayStyleBuf), path.c_str());
     const int autoNdEnabled = static_cast<int>(
         GetPrivateProfileIntW(kIniSection, kIniKeyAutoNdEnabled, 0, path.c_str())
     );
@@ -419,6 +463,7 @@ AppConfig LoadConfig() {
     config.stepPercent = step;
     config.smoothTransition = (smooth != 0);
     config.fullscreenBypass = (fullscreenBypass != 0);
+    config.trayIconStyle = ParseTrayIconStyle(trayStyleBuf);
 
     config.autoNd.enabled = (autoNdEnabled != 0);
     config.autoNd.learnFromWheel = (autoNdLearn != 0);
@@ -462,6 +507,7 @@ bool SaveConfig(const AppConfig& config, bool forceWrite) {
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyStep, std::to_wstring(safe.stepPercent).c_str(), path.c_str()) != FALSE);
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeySmooth, safe.smoothTransition ? L"1" : L"0", path.c_str()) != FALSE);
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyFullscreenBypass, safe.fullscreenBypass ? L"1" : L"0", path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyTrayIconStyle, FormatTrayIconStyle(safe.trayIconStyle), path.c_str()) != FALSE);
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdEnabled, safe.autoNd.enabled ? L"1" : L"0", path.c_str()) != FALSE);
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdLearn, safe.autoNd.learnFromWheel ? L"1" : L"0", path.c_str()) != FALSE);
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdLearnTime, safe.autoNd.learnTimeOfDay ? L"1" : L"0", path.c_str()) != FALSE);

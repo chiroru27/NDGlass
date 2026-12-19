@@ -249,6 +249,7 @@ void ReloadConfigFromDisk(HWND hwnd) {
     );
     g_app->autoNd.ResetRuntimeLocks();
     g_app->autoNd.ApplySettings(g_app->config.autoNd);
+    g_app->tray.SetStyle(g_app->config.trayIconStyle);
     SyncAutoNdTimer(hwnd);
     SyncFullscreenBypassTimer(hwnd);
     SyncAnimationTimer(hwnd);
@@ -259,6 +260,7 @@ void ReloadConfigFromDisk(HWND hwnd) {
         g_app->config.smoothTransition,
         g_app->config.fullscreenBypass,
         ndglass::IsAutoStartEnabled(),
+        g_app->config.trayIconStyle,
         g_app->autoNd.GetSettings()
     );
     SyncTrayVisual();
@@ -318,6 +320,13 @@ void OpenSettingsDialog(HWND mainHwnd) {
     };
     callbacks.onCommitAutoStart = [](bool autoStart) {
         ndglass::SetAutoStartEnabled(autoStart);
+    };
+    callbacks.onCommitTrayIconStyle = [mainHwnd](ndglass::TrayIconStyle style) {
+        if (g_app != nullptr) {
+            g_app->config.trayIconStyle = style;
+            g_app->tray.SetStyle(style);
+            PersistConfigNow(mainHwnd);
+        }
     };
     callbacks.onCommitAutoNd = [mainHwnd](const ndglass::AutoNdSettings& autoNdSettings) {
         if (g_app != nullptr) {
@@ -402,6 +411,7 @@ void OpenSettingsDialog(HWND mainHwnd) {
         g_app->dimmer.IsSmoothTransitionEnabled(),
         g_app->config.fullscreenBypass,
         ndglass::IsAutoStartEnabled(),
+        g_app->config.trayIconStyle,
         g_app->autoNd.GetSettings(),
         std::move(callbacks)
     );
@@ -554,6 +564,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         g_app->dimmer.IsSmoothTransitionEnabled(),
                         g_app->config.fullscreenBypass,
                         ndglass::IsAutoStartEnabled(),
+                        g_app->config.trayIconStyle,
                         g_app->autoNd.GetSettings()
                     );
                     break;
@@ -569,6 +580,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         g_app->dimmer.IsSmoothTransitionEnabled(),
                         g_app->config.fullscreenBypass,
                         next,
+                        g_app->config.trayIconStyle,
                         g_app->autoNd.GetSettings()
                     );
                     break;
@@ -695,6 +707,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                 g_app->dimmer.IsSmoothTransitionEnabled(),
                                 g_app->config.fullscreenBypass,
                                 ndglass::IsAutoStartEnabled(),
+                                g_app->config.trayIconStyle,
                                 g_app->autoNd.GetSettings()
                             );
                         }
@@ -708,6 +721,17 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         SyncAnimationTimer(hwnd);
                         SyncTrayVisual();
                     }
+                }
+            }
+            return 0;
+        }
+
+        case WM_SETTINGCHANGE: {
+            // Windows のライト／ダークテーマ変更時にシステム連動トレイアイコンを即時再描画する
+            if (g_app != nullptr) {
+                const wchar_t* area = reinterpret_cast<const wchar_t*>(lParam);
+                if (area == nullptr || _wcsicmp(area, L"ImmersiveColorSet") == 0) {
+                    g_app->tray.RefreshTheme();
                 }
             }
             return 0;
@@ -914,6 +938,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     SyncFullscreenBypassTimer(hwnd);
 
     // 3. タスクトレイアイコンを登録（起動アニメーション開始時は現在補間値から滑らかに追従）
+    app.tray.SetStyle(app.config.trayIconStyle);
     if (!app.tray.Create(
             hwnd,
             app.dimmer.GetEffectiveGainPercent(),

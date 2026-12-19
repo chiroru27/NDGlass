@@ -9,6 +9,13 @@
 
 namespace ndglass {
 
+enum class TrayIconStyle {
+    Original = 0, // オリジナル（光学レンズ＋シアンゲージ）
+    System = 1,   // システム（Windows タスクバーのテーマに連動したモノクロ）
+    Light = 2,    // ライト（ライトテーマ向けの黒系モノクロ）
+    Dark = 3,     // ダーク（ダークテーマ向けの白系モノクロ）
+};
+
 struct AppConfig {
     int gainPercent = kHardMaxGainPercent;
     bool enabled = true;
@@ -18,6 +25,7 @@ struct AppConfig {
     int stepPercent = kDefaultStepPercent;
     bool smoothTransition = true;
     bool fullscreenBypass = false;
+    TrayIconStyle trayIconStyle = TrayIconStyle::Original;
     AutoNdSettings autoNd;
 };
 

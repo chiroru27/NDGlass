@@ -47,6 +47,7 @@ constexpr int kIdSliderStep = 2003;
 constexpr int kIdChkSmooth = 2004;
 constexpr int kIdChkAutoStart = 2005;
 constexpr int kIdChkFullscreenBypass = 2006;
+constexpr int kIdCmbTrayStyle = 2007;
 constexpr int kIdBtnResetDefaults = 2010;
 constexpr int kIdBtnClose = 2011;
 constexpr int kIdLblCopyright = 2012;
@@ -754,6 +755,7 @@ void SettingsWindow::OpenOrActivate(
     bool smoothTransition,
     bool fullscreenBypass,
     bool autoStartEnabled,
+    TrayIconStyle trayIconStyle,
     const AutoNdSettings& autoNdSettings,
     SettingsCallbacks callbacks
 ) {
@@ -774,11 +776,12 @@ void SettingsWindow::OpenOrActivate(
     currentSmooth_ = smoothTransition;
     currentFullscreenBypass_ = fullscreenBypass;
     currentAutoStart_ = autoStartEnabled;
+    currentTrayStyle_ = trayIconStyle;
     currentAutoNd_ = autoNdSettings;
     callbacks_ = std::move(callbacks);
 
     if (hwnd_ != nullptr && IsWindow(hwnd_)) {
-        SyncValues(minGainPercent, maxGainPercent, stepPercent, smoothTransition, fullscreenBypass, autoStartEnabled, autoNdSettings);
+        SyncValues(minGainPercent, maxGainPercent, stepPercent, smoothTransition, fullscreenBypass, autoStartEnabled, trayIconStyle, autoNdSettings);
         ShowWindow(hwnd_, SW_SHOWNORMAL);
         SetForegroundWindow(hwnd_);
         return;
@@ -898,6 +901,7 @@ void SettingsWindow::SyncValues(
     bool smoothTransition,
     bool fullscreenBypass,
     bool autoStartEnabled,
+    TrayIconStyle trayIconStyle,
     const AutoNdSettings& autoNdSettings
 ) {
     confirmedMin_ = minGainPercent;
@@ -909,6 +913,7 @@ void SettingsWindow::SyncValues(
     currentSmooth_ = smoothTransition;
     currentFullscreenBypass_ = fullscreenBypass;
     currentAutoStart_ = autoStartEnabled;
+    currentTrayStyle_ = trayIconStyle;
 
     const int draggingTargetApl = currentAutoNd_.targetApl;
     const auto draggingTimeOffsets = currentAutoNd_.timeOffsets;
@@ -928,6 +933,7 @@ void SettingsWindow::SyncValues(
     SendMessageW(chkSmooth_, BM_SETCHECK, currentSmooth_ ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(chkFullscreenBypass_, BM_SETCHECK, currentFullscreenBypass_ ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(chkAutoStart_, BM_SETCHECK, currentAutoStart_ ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(cmbTrayStyle_, CB_SETCURSEL, static_cast<WPARAM>(ClampInt(static_cast<int>(currentTrayStyle_), 0, 3)), 0);
     UpdateLabels();
     UpdateAutoNdUi();
     suppressControlEvents_ = false;
@@ -2323,7 +2329,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
     grpRange_ = addGen(CreateWindowExW(
         0, L"BUTTON", L"明るさの調整範囲",
         WS_CHILD | BS_GROUPBOX,
-        pageX, pageY, pageW, Scale(140),
+        pageX, pageY, pageW, Scale(132),
         hwnd, nullptr, hInstance_, nullptr
     ));
     setFont(grpRange_, uiFont_);
@@ -2331,7 +2337,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
     lblRangeValue_ = addGen(CreateWindowExW(
         0, L"STATIC", L"",
         WS_CHILD | SS_RIGHT | SS_NOPREFIX,
-        pageX + Scale(16), pageY + Scale(24), pageW - Scale(32), Scale(20),
+        pageX + Scale(16), pageY + Scale(20), pageW - Scale(32), Scale(20),
         hwnd, nullptr, hInstance_, nullptr
     ));
     setFont(lblRangeValue_, boldFont_);
@@ -2339,23 +2345,23 @@ void SettingsWindow::CreateControls(HWND hwnd) {
     rangeSlider_ = addGen(CreateWindowExW(
         0, kRangeSliderClass, L"",
         WS_CHILD,
-        pageX + Scale(12), pageY + Scale(48), pageW - Scale(24), Scale(54),
+        pageX + Scale(12), pageY + Scale(42), pageW - Scale(24), Scale(54),
         hwnd, nullptr, hInstance_, this
     ));
 
     lblRangeHint_ = addGen(CreateWindowExW(
         0, L"STATIC", L"※ 左つまみ（下限）を離すとプレビューし、5 秒間の確認画面が出ます。",
         WS_CHILD | SS_LEFT | SS_NOPREFIX,
-        pageX + Scale(16), pageY + Scale(110), pageW - Scale(32), Scale(20),
+        pageX + Scale(16), pageY + Scale(102), pageW - Scale(32), Scale(20),
         hwnd, nullptr, hInstance_, nullptr
     ));
     setFont(lblRangeHint_, helpFont_);
 
-    const int behY = pageY + Scale(148);
+    const int behY = pageY + Scale(140);
     grpBehavior_ = addGen(CreateWindowExW(
         0, L"BUTTON", L"操作・動作設定",
         WS_CHILD | BS_GROUPBOX,
-        pageX, behY, pageW, Scale(240),
+        pageX, behY, pageW, Scale(176),
         hwnd, nullptr, hInstance_, nullptr
     ));
     setFont(grpBehavior_, uiFont_);
@@ -2363,7 +2369,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
     lblStepTitle_ = addGen(CreateWindowExW(
         0, L"STATIC", L"ホイール / タッチパッド 1 ノッチの変化量",
         WS_CHILD | SS_LEFT | SS_NOPREFIX,
-        pageX + Scale(16), behY + Scale(24), Scale(280), Scale(20),
+        pageX + Scale(16), behY + Scale(22), Scale(280), Scale(20),
         hwnd, nullptr, hInstance_, nullptr
     ));
     setFont(lblStepTitle_, uiFont_);
@@ -2371,7 +2377,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
     lblStepValue_ = addGen(CreateWindowExW(
         0, L"STATIC", L"",
         WS_CHILD | SS_RIGHT | SS_NOPREFIX,
-        pageX + pageW - Scale(136), behY + Scale(24), Scale(120), Scale(20),
+        pageX + pageW - Scale(136), behY + Scale(22), Scale(120), Scale(20),
         hwnd, nullptr, hInstance_, nullptr
     ));
     setFont(lblStepValue_, boldFont_);
@@ -2379,7 +2385,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
     sliderStep_ = addGen(CreateWindowExW(
         0, TRACKBAR_CLASSW, L"",
         WS_CHILD | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
-        pageX + Scale(12), behY + Scale(46), pageW - Scale(24), Scale(28),
+        pageX + Scale(12), behY + Scale(44), pageW - Scale(24), Scale(26),
         hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdSliderStep)), hInstance_, nullptr
     ));
     SendMessageW(sliderStep_, TBM_SETRANGE, TRUE, MAKELPARAM(1, 25));
@@ -2387,9 +2393,9 @@ void SettingsWindow::CreateControls(HWND hwnd) {
     SendMessageW(sliderStep_, TBM_SETPOS, TRUE, currentStep_);
 
     chkSmooth_ = addGen(CreateWindowExW(
-        0, L"BUTTON", L"明るさの変化をなめらかにする（アニメーション）",
+        0, L"BUTTON", L"明るさの変化をなめらかにする",
         WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
-        pageX + Scale(16), behY + Scale(84), pageW - Scale(32), Scale(24),
+        pageX + Scale(16), behY + Scale(78), pageW - Scale(32), Scale(24),
         hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdChkSmooth)), hInstance_, nullptr
     ));
     setFont(chkSmooth_, uiFont_);
@@ -2398,30 +2404,50 @@ void SettingsWindow::CreateControls(HWND hwnd) {
     chkFullscreenBypass_ = addGen(CreateWindowExW(
         0, L"BUTTON", L"フルスクリーン時（動画・ゲーム等）は自動で一時解除する",
         WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
-        pageX + Scale(16), behY + Scale(114), pageW - Scale(32), Scale(24),
+        pageX + Scale(16), behY + Scale(108), pageW - Scale(32), Scale(24),
         hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdChkFullscreenBypass)), hInstance_, nullptr
     ));
     setFont(chkFullscreenBypass_, uiFont_);
     SendMessageW(chkFullscreenBypass_, BM_SETCHECK, currentFullscreenBypass_ ? BST_CHECKED : BST_UNCHECKED, 0);
 
     chkAutoStart_ = addGen(CreateWindowExW(
-        0, L"BUTTON", L"Windows 起動時に NDGlass を自動起動する（スタートアップに作成）",
+        0, L"BUTTON", L"Windows 起動時に NDGlass を自動起動する",
         WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
-        pageX + Scale(16), behY + Scale(144), pageW - Scale(32), Scale(24),
+        pageX + Scale(16), behY + Scale(138), pageW - Scale(32), Scale(24),
         hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdChkAutoStart)), hInstance_, nullptr
     ));
     setFont(chkAutoStart_, uiFont_);
     SendMessageW(chkAutoStart_, BM_SETCHECK, currentAutoStart_ ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    lblHotkeyHint_ = addGen(CreateWindowExW(
-        0, L"STATIC",
-        L"※ 緊急解除ホットキー: Ctrl + Alt + Shift + 0\r\n"
-        L"　どの画面からでも即座に 100%（フィルター OFF）へ戻します。",
-        WS_CHILD | SS_LEFT | SS_NOPREFIX,
-        pageX + Scale(16), behY + Scale(182), pageW - Scale(32), Scale(40),
+    const int styleY = pageY + Scale(324);
+    grpStyle_ = addGen(CreateWindowExW(
+        0, L"BUTTON", L"スタイル設定",
+        WS_CHILD | BS_GROUPBOX,
+        pageX, styleY, pageW, Scale(64),
         hwnd, nullptr, hInstance_, nullptr
     ));
-    setFont(lblHotkeyHint_, helpFont_);
+    setFont(grpStyle_, uiFont_);
+
+    lblTrayStyle_ = addGen(CreateWindowExW(
+        0, L"STATIC", L"トレイアイコン:",
+        WS_CHILD | SS_LEFT | SS_NOPREFIX,
+        pageX + Scale(16), styleY + Scale(27), Scale(116), Scale(22),
+        hwnd, nullptr, hInstance_, nullptr
+    ));
+    setFont(lblTrayStyle_, uiFont_);
+
+    cmbTrayStyle_ = addGen(CreateWindowExW(
+        0, L"COMBOBOX", L"",
+        WS_CHILD | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
+        pageX + Scale(136), styleY + Scale(24), Scale(144), Scale(160),
+        hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdCmbTrayStyle)), hInstance_, nullptr
+    ));
+    setFont(cmbTrayStyle_, uiFont_);
+    SendMessageW(cmbTrayStyle_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"オリジナル"));
+    SendMessageW(cmbTrayStyle_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"システム"));
+    SendMessageW(cmbTrayStyle_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"ライト"));
+    SendMessageW(cmbTrayStyle_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"ダーク"));
+    SendMessageW(cmbTrayStyle_, CB_SETCURSEL, static_cast<WPARAM>(ClampInt(static_cast<int>(currentTrayStyle_), 0, 3)), 0);
 
     // ========================================================================
     // タブ 1: オート ND（自動調光・統合ライブスライダー・時間帯指定）
@@ -3098,10 +3124,12 @@ void SettingsWindow::HandleResetDefaults() {
     currentStep_ = kDefaultStepPercent;
     currentSmooth_ = true;
     currentFullscreenBypass_ = false;
+    currentTrayStyle_ = TrayIconStyle::Original;
     suppressControlEvents_ = true;
     SendMessageW(sliderStep_, TBM_SETPOS, TRUE, currentStep_);
     SendMessageW(chkSmooth_, BM_SETCHECK, BST_CHECKED, 0);
     SendMessageW(chkFullscreenBypass_, BM_SETCHECK, BST_UNCHECKED, 0);
+    SendMessageW(cmbTrayStyle_, CB_SETCURSEL, static_cast<WPARAM>(TrayIconStyle::Original), 0);
     suppressControlEvents_ = false;
 
     if (callbacks_.onCommitStep) {
@@ -3112,6 +3140,9 @@ void SettingsWindow::HandleResetDefaults() {
     }
     if (callbacks_.onCommitFullscreenBypass) {
         callbacks_.onCommitFullscreenBypass(false);
+    }
+    if (callbacks_.onCommitTrayIconStyle) {
+        callbacks_.onCommitTrayIconStyle(TrayIconStyle::Original);
     }
 
     if (confirmedMin_ > kDefaultMinGainPercent) {
@@ -3400,6 +3431,18 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     }
                     return 0;
 
+                case kIdCmbTrayStyle:
+                    if (HIWORD(wParam) == CBN_SELCHANGE) {
+                        const LRESULT sel = SendMessageW(cmbTrayStyle_, CB_GETCURSEL, 0, 0);
+                        if (sel >= 0 && sel <= 3) {
+                            currentTrayStyle_ = static_cast<TrayIconStyle>(sel);
+                            if (callbacks_.onCommitTrayIconStyle) {
+                                callbacks_.onCommitTrayIconStyle(currentTrayStyle_);
+                            }
+                        }
+                    }
+                    return 0;
+
                 case kIdChkAutoNdEnabled:
                     currentAutoNd_.enabled = (SendMessageW(chkAutoNdEnabled_, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     if (callbacks_.onCommitAutoNd) {
@@ -3562,7 +3605,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (id == kIdLinkGitHub) {
                 SetTextColor(hdc, RGB(0, 102, 204));
             } else if (id == kIdAboutVersionLabel || id == kIdAboutDescLabel ||
-                       ctrl == lblRangeHint_ || ctrl == lblHotkeyHint_ ||
+                       ctrl == lblRangeHint_ ||
                        ctrl == lblAutoNdHint_ || ctrl == lblAutoNdLiveStatus_ ||
                        ctrl == lblUpdateStatus_ || ctrl == lblIniHint_) {
                 SetTextColor(hdc, RGB(96, 96, 96));

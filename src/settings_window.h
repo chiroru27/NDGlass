@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "auto_nd.h"
+#include "config.h"
 #include "update_checker.h"
 
 // UClock と完全同一の設計・体験（角丸カード・左サイドバー伸び縮みバー・右ペインフェード＆スライドアップ・3段 About タブ）
@@ -32,6 +33,8 @@ struct SettingsCallbacks {
     std::function<void(bool fullscreenBypass)> onCommitFullscreenBypass;
     // Windows 起動時の自動起動 ON/OFF（shell:startup ショートカット）
     std::function<void(bool autoStart)> onCommitAutoStart;
+    // トレイアイコンスタイルの変更反映と保存
+    std::function<void(TrayIconStyle style)> onCommitTrayIconStyle;
     // オート ND 設定の反映と保存
     std::function<void(const AutoNdSettings& settings)> onCommitAutoNd;
     // 現在の画面光量を即座に目標上限として学習する
@@ -63,6 +66,7 @@ public:
         bool smoothTransition,
         bool fullscreenBypass,
         bool autoStartEnabled,
+        TrayIconStyle trayIconStyle,
         const AutoNdSettings& autoNdSettings,
         SettingsCallbacks callbacks
     );
@@ -75,6 +79,7 @@ public:
         bool smoothTransition,
         bool fullscreenBypass,
         bool autoStartEnabled,
+        TrayIconStyle trayIconStyle,
         const AutoNdSettings& autoNdSettings
     );
 
@@ -216,7 +221,9 @@ private:
     HWND chkSmooth_ = nullptr;
     HWND chkFullscreenBypass_ = nullptr;
     HWND chkAutoStart_ = nullptr;
-    HWND lblHotkeyHint_ = nullptr;
+    HWND grpStyle_ = nullptr;
+    HWND lblTrayStyle_ = nullptr;
+    HWND cmbTrayStyle_ = nullptr;
 
     // タブ 1: オート ND（自動調光・統合ライブスライダー・時間帯指定）
     std::vector<HWND> autoNdControls_;
@@ -270,6 +277,7 @@ private:
     bool currentSmooth_ = true;
     bool currentFullscreenBypass_ = false;
     bool currentAutoStart_ = false;
+    TrayIconStyle currentTrayStyle_ = TrayIconStyle::Original;
     AutoNdSettings currentAutoNd_;
     double liveAutoNdApl_ = 0.0;
     bool liveAutoNdHasSample_ = false;

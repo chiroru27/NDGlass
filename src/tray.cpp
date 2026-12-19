@@ -36,7 +36,8 @@ bool TrayIcon::Create(
     const float initialIconPercent = (displayPercentOverride >= 0.0f)
         ? displayPercentOverride
         : static_cast<float>(effectivePercent);
-    HICON newIcon = CreateGaugeIcon(initialIconPercent, enabled);
+    const bool darkTaskbar = (style_ == TrayIconStyle::System) ? IsSystemTaskbarDarkMode() : lastRenderedDarkTaskbar_;
+    HICON newIcon = CreateGaugeIcon(initialIconPercent, enabled, style_, darkTaskbar);
     if (newIcon == nullptr) {
         newIcon = LoadIconW(nullptr, IDI_APPLICATION);
     }
@@ -63,6 +64,8 @@ bool TrayIcon::Create(
     currentIcon_ = newIcon;
     lastRenderedPercent_ = initialIconPercent;
     lastRenderedEnabled_ = enabled;
+    lastRenderedStyle_ = style_;
+    lastRenderedDarkTaskbar_ = darkTaskbar;
     lastAnimIconTick_ = 0;
     added_ = true;
     return true;
@@ -117,8 +120,12 @@ void TrayIcon::UpdateVisual(
         (storedPercent != lastStoredPercent_) ||
         (autoNdActive != lastAutoNdActive_) ||
         (fullscreenBypassed != lastFullscreenBypassed_);
+    const bool darkTaskbar = (style_ == TrayIconStyle::System) ? IsSystemTaskbarDarkMode() : lastRenderedDarkTaskbar_;
+    const bool themeChanged = (style_ == TrayIconStyle::System) && (darkTaskbar != lastRenderedDarkTaskbar_);
     const bool iconChanged =
         (enabled != lastRenderedEnabled_) ||
+        (style_ != lastRenderedStyle_) ||
+        themeChanged ||
         (enabled && std::fabs(targetIconPercent - lastRenderedPercent_) >= 0.25f);
 
     lastEffectivePercent_ = effectivePercent;
@@ -131,7 +138,7 @@ void TrayIcon::UpdateVisual(
         return;
     }
 
-    HICON newIcon = iconChanged ? CreateGaugeIcon(targetIconPercent, enabled) : nullptr;
+    HICON newIcon = iconChanged ? CreateGaugeIcon(targetIconPercent, enabled, style_, darkTaskbar) : nullptr;
 
     NOTIFYICONDATAW nid = {};
     nid.cbSize = sizeof(nid);
@@ -155,6 +162,8 @@ void TrayIcon::UpdateVisual(
             currentIcon_ = newIcon;
             lastRenderedPercent_ = targetIconPercent;
             lastRenderedEnabled_ = enabled;
+            lastRenderedStyle_ = style_;
+            lastRenderedDarkTaskbar_ = darkTaskbar;
             lastAnimIconTick_ = GetTickCount64();
         }
     } else if (newIcon != nullptr) {
@@ -179,7 +188,7 @@ void TrayIcon::UpdateGaugeIconAnimated(float displayPercent, bool enabled) {
         return;
     }
 
-    HICON newIcon = CreateGaugeIcon(displayPercent, enabled);
+    HICON newIcon = CreateGaugeIcon(displayPercent, enabled, style_, lastRenderedDarkTaskbar_);
     if (newIcon == nullptr) {
         return;
     }
@@ -198,9 +207,58 @@ void TrayIcon::UpdateGaugeIconAnimated(float displayPercent, bool enabled) {
         currentIcon_ = newIcon;
         lastRenderedPercent_ = displayPercent;
         lastRenderedEnabled_ = enabled;
+        lastRenderedStyle_ = style_;
         lastAnimIconTick_ = now;
     } else {
         DestroyIcon(newIcon);
+    }
+}
+
+void TrayIcon::ForceRedrawIcon() {
+    if (!added_ || hwnd_ == nullptr) {
+        return;
+    }
+    const bool darkTaskbar = (style_ == TrayIconStyle::System) ? IsSystemTaskbarDarkMode() : lastRenderedDarkTaskbar_;
+    HICON newIcon = CreateGaugeIcon(lastRenderedPercent_, lastRenderedEnabled_, style_, darkTaskbar);
+    if (newIcon == nullptr) {
+        return;
+    }
+
+    NOTIFYICONDATAW nid = {};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd_;
+    nid.uID = kTrayIconId;
+    nid.uFlags = NIF_ICON;
+    nid.hIcon = newIcon;
+
+    if (Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+        if (currentIcon_ != nullptr) {
+            DestroyIcon(currentIcon_);
+        }
+        currentIcon_ = newIcon;
+        lastRenderedStyle_ = style_;
+        lastRenderedDarkTaskbar_ = darkTaskbar;
+        lastAnimIconTick_ = GetTickCount64();
+    } else {
+        DestroyIcon(newIcon);
+    }
+}
+
+void TrayIcon::SetStyle(TrayIconStyle style) {
+    const bool changed = (style_ != style);
+    style_ = style;
+    if (changed && added_) {
+        ForceRedrawIcon();
+    }
+}
+
+void TrayIcon::RefreshTheme() {
+    if (!added_ || style_ != TrayIconStyle::System) {
+        return;
+    }
+    const bool darkTaskbar = IsSystemTaskbarDarkMode();
+    if (darkTaskbar != lastRenderedDarkTaskbar_) {
+        ForceRedrawIcon();
     }
 }
 
@@ -330,7 +388,7 @@ void TrayIcon::ShowContextMenu(
     }
 }
 
-HICON TrayIcon::CreateGaugeIcon(float displayPercent, bool enabled) const {
+HICON TrayIcon::CreateGaugeIcon(float displayPercent, bool enabled, TrayIconStyle style, bool darkTaskbar) const {
     // システムの DPI に合わせた最適なトレイアイコンサイズを取得
     UINT dpi = GetDpiForSystem();
     if (dpi == 0) {
@@ -346,6 +404,71 @@ HICON TrayIcon::CreateGaugeIcon(float displayPercent, bool enabled) const {
     graphics.Clear(Gdiplus::Color(0, 0, 0, 0));
 
     const float sizeF = static_cast<float>(iconSize);
+
+    if (style != TrayIconStyle::Original) {
+        // モノクロ（Windows 11 純正風・透過ベース＋単色リングゲージ）
+        // システム: タスクバーテーマ連動 / ダーク: 暗い背景向けの白 / ライト: 明るい背景向けの黒
+        const bool useLightInk = (style == TrayIconStyle::Dark) ||
+            (style == TrayIconStyle::System && darkTaskbar);
+        const BYTE ink = useLightInk ? 255 : 24;
+
+        const float strokeWidth = (std::max)(1.9f, sizeF * 0.135f);
+        const float outerPad = (std::max)(1.0f, sizeF * 0.08f);
+        const float ringMargin = outerPad + strokeWidth * 0.5f;
+        const float ringDiameter = sizeF - (ringMargin * 2.0f);
+
+        if (!enabled) {
+            // 一時 OFF 状態: 控えめな単色リング＋くっきり斜線
+            Gdiplus::Pen offRingPen(
+                Gdiplus::Color(useLightInk ? 135 : 120, ink, ink, ink),
+                strokeWidth * 0.92f
+            );
+            graphics.DrawEllipse(&offRingPen, ringMargin, ringMargin, ringDiameter, ringDiameter);
+
+            const float inset = sizeF * 0.24f;
+            Gdiplus::Pen slashPen(
+                Gdiplus::Color(useLightInk ? 235 : 225, ink, ink, ink),
+                (std::max)(1.6f, strokeWidth * 0.85f)
+            );
+            slashPen.SetStartCap(Gdiplus::LineCapRound);
+            slashPen.SetEndCap(Gdiplus::LineCapRound);
+            graphics.DrawLine(&slashPen, inset, sizeF - inset, sizeF - inset, inset);
+        } else {
+            const float clamped = (std::max)(0.0f, (std::min)(displayPercent, 100.0f));
+            const bool isFull = (clamped >= 99.8f);
+
+            // 背景トラックリング（ゲージの残り割合が直感的に分かる薄い単色リング）
+            if (!isFull) {
+                Gdiplus::Pen trackPen(
+                    Gdiplus::Color(useLightInk ? 72 : 60, ink, ink, ink),
+                    strokeWidth * 0.90f
+                );
+                graphics.DrawEllipse(&trackPen, ringMargin, ringMargin, ringDiameter, ringDiameter);
+            }
+
+            // 現在値の円弧ゲージ（12 時方向から時計回り）
+            const float sweepAngle = 360.0f * (clamped / 100.0f);
+            Gdiplus::Pen gaugePen(
+                Gdiplus::Color(useLightInk ? 245 : 235, ink, ink, ink),
+                strokeWidth
+            );
+            gaugePen.SetStartCap(Gdiplus::LineCapRound);
+            gaugePen.SetEndCap(Gdiplus::LineCapRound);
+
+            if (isFull) {
+                graphics.DrawEllipse(&gaugePen, ringMargin, ringMargin, ringDiameter, ringDiameter);
+            } else if (sweepAngle > 0.2f) {
+                graphics.DrawArc(&gaugePen, ringMargin, ringMargin, ringDiameter, ringDiameter, -90.0f, sweepAngle);
+            }
+        }
+
+        HICON hIcon = nullptr;
+        if (bitmap.GetHICON(&hIcon) != Gdiplus::Ok) {
+            return nullptr;
+        }
+        return hIcon;
+    }
+
     const float cx = sizeF * 0.5f;
     const float cy = sizeF * 0.5f;
     const float bgMargin = (std::max)(0.5f, sizeF * 0.035f);
