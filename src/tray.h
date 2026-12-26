@@ -20,6 +20,19 @@ constexpr UINT kMenuCmdToggleAutoStart = 1002;
 constexpr UINT kMenuCmdOpenIni = 1003;
 constexpr UINT kMenuCmdReloadIni = 1004;
 constexpr UINT kMenuCmdExit = 1005;
+constexpr UINT kMenuCmdQuickAddAppRule = 1007;
+constexpr UINT kMenuCmdOpenAppRuleDetails = 1008;
+constexpr UINT kMenuCmdToggleTopAppRule = 1009;
+
+// 右クリックメニュー「アプリ別ルール」サブメニュー表示用の最前面アプリ情報
+struct TrayQuickAppRuleInfo {
+    bool available = false;
+    bool alreadyRegistered = false;
+    bool ruleEnabled = true;
+    std::wstring displayName;
+    HWND previewHwnd = nullptr; // DWM ライブサムネイル対象ウィンドウ
+    HICON appIcon = nullptr;    // 本物のアプリアイコン（呼び出し側所有）
+};
 
 class TrayIcon {
 public:
@@ -38,7 +51,8 @@ public:
         bool autoNdActive = false,
         bool fullscreenBypassed = false,
         float displayPercentOverride = -1.0f,
-        const std::wstring& activeAppRule = {}
+        const std::wstring& activeAppRule = {},
+        bool idleDimmed = false
     );
 
     // タスクトレイからアイコンを削除し、リソースを解放する
@@ -55,7 +69,8 @@ public:
         bool autoNdActive = false,
         bool fullscreenBypassed = false,
         float displayPercentOverride = -1.0f,
-        const std::wstring& activeAppRule = {}
+        const std::wstring& activeAppRule = {},
+        bool idleDimmed = false
     );
 
     // アニメーション中の円弧ゲージ専用軽量更新（約 35fps 上限・NIF_ICON のみ送信）
@@ -78,11 +93,16 @@ public:
         bool autoNdActive,
         bool autoStartEnabled,
         bool shiftHeld,
-        const std::wstring& activeAppRule = {}
+        const std::wstring& activeAppRule = {},
+        const TrayQuickAppRuleInfo& quickAppRule = {},
+        bool idleDimmed = false
     );
 
+    // Windows 通知センターへトレイ通知（NIF_INFO）を表示する（クリック時は NIN_BALLOONUSERCLICK が届く）
+    bool ShowBalloonNotification(const std::wstring& title, const std::wstring& body, HICON appIcon = nullptr);
+
 private:
-    HICON CreateGaugeIcon(float displayPercent, bool enabled, TrayIconStyle style, bool darkTaskbar) const;
+    HICON CreateGaugeIcon(float displayPercent, bool enabled, TrayIconStyle style, bool darkTaskbar, bool idleDimmed) const;
     void ForceRedrawIcon();
     void BuildTooltipText(
         wchar_t* buffer,
@@ -92,7 +112,8 @@ private:
         int storedPercent,
         bool autoNdActive,
         bool fullscreenBypassed,
-        const std::wstring& activeAppRule
+        const std::wstring& activeAppRule,
+        bool idleDimmed
     ) const;
 
     HWND hwnd_ = nullptr;
@@ -107,8 +128,10 @@ private:
     bool lastAutoNdActive_ = false;
     bool lastFullscreenBypassed_ = false;
     std::wstring lastActiveAppRule_;
+    bool lastIdleDimmed_ = false;
     float lastRenderedPercent_ = 100.0f;
     bool lastRenderedEnabled_ = true;
+    bool lastRenderedIdleDimmed_ = false;
     TrayIconStyle style_ = TrayIconStyle::Original;
     TrayIconStyle lastRenderedStyle_ = TrayIconStyle::Original;
     bool lastRenderedDarkTaskbar_ = true;

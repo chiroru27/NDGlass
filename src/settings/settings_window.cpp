@@ -23,21 +23,6 @@ using namespace settings_internal;
 
 namespace {
 
-double NowMs() {
-    static const double kFreqInvMs = []() {
-        LARGE_INTEGER freq{};
-        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
-            return 1000.0 / static_cast<double>(freq.QuadPart);
-        }
-        return 0.0;
-    }();
-    LARGE_INTEGER now{};
-    if (kFreqInvMs > 0.0 && QueryPerformanceCounter(&now)) {
-        return static_cast<double>(now.QuadPart) * kFreqInvMs;
-    }
-    return static_cast<double>(GetTickCount64());
-}
-
 const wchar_t* ResolveFluentIconFontName() {
     static const wchar_t* cached = []() -> const wchar_t* {
         Gdiplus::FontFamily fluent(L"Segoe Fluent Icons");
@@ -189,8 +174,10 @@ void SettingsWindow::OpenOrActivate(
     bool autoStartEnabled,
     TrayIconStyle trayIconStyle,
     bool appRulesEnabled,
+    bool showAppRuleInContextMenu,
     const std::vector<AppRule>& appRules,
     const AutoNdSettings& autoNdSettings,
+    const IdleDimSettings& idleDimSettings,
     SettingsCallbacks callbacks
 ) {
     // 5 秒間の下限変更確認ダイアログ表示中は状態を上書きせず確認画面を前面へ戻す
@@ -212,12 +199,14 @@ void SettingsWindow::OpenOrActivate(
     currentAutoStart_ = autoStartEnabled;
     currentTrayStyle_ = trayIconStyle;
     currentAppRulesEnabled_ = appRulesEnabled;
+    currentShowAppRuleInMenu_ = showAppRuleInContextMenu;
     currentAppRules_ = appRules;
     currentAutoNd_ = autoNdSettings;
+    currentIdleDim_ = idleDimSettings;
     callbacks_ = std::move(callbacks);
 
     if (hwnd_ != nullptr && IsWindow(hwnd_)) {
-        SyncValues(minGainPercent, maxGainPercent, stepPercent, smoothTransition, fullscreenBypass, autoStartEnabled, trayIconStyle, appRulesEnabled, appRules, autoNdSettings);
+        SyncValues(minGainPercent, maxGainPercent, stepPercent, smoothTransition, fullscreenBypass, autoStartEnabled, trayIconStyle, appRulesEnabled, showAppRuleInContextMenu, appRules, autoNdSettings, idleDimSettings);
         ShowWindow(hwnd_, SW_SHOWNORMAL);
         SetForegroundWindow(hwnd_);
         return;
@@ -227,7 +216,7 @@ void SettingsWindow::OpenOrActivate(
     if (!controlsInitialized) {
         INITCOMMONCONTROLSEX icc = {};
         icc.dwSize = sizeof(icc);
-        icc.dwICC = ICC_BAR_CLASSES | ICC_STANDARD_CLASSES;
+        icc.dwICC = ICC_BAR_CLASSES | ICC_STANDARD_CLASSES | ICC_UPDOWN_CLASS;
         InitCommonControlsEx(&icc);
 
         WNDCLASSEXW wc = {};
@@ -307,7 +296,7 @@ void SettingsWindow::OpenOrActivate(
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     const DWORD exStyle = WS_EX_DLGMODALFRAME | WS_EX_COMPOSITED;
 
-    RECT rc = { 0, 0, Scale(662), Scale(492) };
+    RECT rc = { 0, 0, Scale(662), Scale(562) };
     AdjustWindowRectExForDpi(&rc, style, FALSE, exStyle, dpi_);
     const int winW = rc.right - rc.left;
     const int winH = rc.bottom - rc.top;
@@ -357,8 +346,10 @@ void SettingsWindow::SyncValues(
     bool autoStartEnabled,
     TrayIconStyle trayIconStyle,
     bool appRulesEnabled,
+    bool showAppRuleInContextMenu,
     const std::vector<AppRule>& appRules,
-    const AutoNdSettings& autoNdSettings
+    const AutoNdSettings& autoNdSettings,
+    const IdleDimSettings& idleDimSettings
 ) {
     confirmedMin_ = minGainPercent;
     if (dragTarget_ == DragTarget::None) {
@@ -371,7 +362,9 @@ void SettingsWindow::SyncValues(
     currentAutoStart_ = autoStartEnabled;
     currentTrayStyle_ = trayIconStyle;
     currentAppRulesEnabled_ = appRulesEnabled;
+    currentShowAppRuleInMenu_ = showAppRuleInContextMenu;
     currentAppRules_ = appRules;
+    currentIdleDim_ = idleDimSettings;
 
     const int draggingTargetApl = currentAutoNd_.targetApl;
     const auto draggingTimeOffsets = currentAutoNd_.timeOffsets;
@@ -393,10 +386,14 @@ void SettingsWindow::SyncValues(
     SendMessageW(chkAutoStart_, BM_SETCHECK, currentAutoStart_ ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(cmbTrayStyle_, CB_SETCURSEL, static_cast<WPARAM>(ClampInt(static_cast<int>(currentTrayStyle_), 0, 3)), 0);
     SendMessageW(chkAppRulesEnabled_, BM_SETCHECK, currentAppRulesEnabled_ ? BST_CHECKED : BST_UNCHECKED, 0);
+    if (chkShowAppRuleInMenu_ != nullptr) {
+        SendMessageW(chkShowAppRuleInMenu_, BM_SETCHECK, currentShowAppRuleInMenu_ ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
     RefreshAppRulesList();
     UpdateLabels();
     UpdateAutoNdUi();
     UpdateTimelineUi();
+    UpdatePowerSaveUi();
     suppressControlEvents_ = false;
     if (rangeSlider_ != nullptr) {
         InvalidateRect(rangeSlider_, nullptr, FALSE);
@@ -588,7 +585,9 @@ bool SettingsWindow::CaptureRightPaneSnapshot() {
                     ? autoNdControls_
                     : ((activeTab_ == kTabTimeline)
                         ? timelineControls_
-                        : ((activeTab_ == kTabAppRules) ? appRuleControls_ : aboutControls_)));
+                        : ((activeTab_ == kTabAppRules)
+                            ? appRuleControls_
+                            : ((activeTab_ == kTabPowerSave) ? powerSaveControls_ : aboutControls_))));
             for (HWND ctrl : tabCtrls) {
                 if (ctrl == nullptr || !IsWindow(ctrl)) {
                     continue;
@@ -738,10 +737,14 @@ void SettingsWindow::StepRightPaneAnimation(double nowMs) {
 
 void SettingsWindow::StepAllAnimations() {
     const double nowMs = NowMs();
+    const bool needMainUpdate = (navAnimating_ || paneFading_);
     StepSidebarAnimation(nowMs);
     StepRightPaneAnimation(nowMs);
-    if (hwnd_ != nullptr && IsWindow(hwnd_)) {
+    StepTimelineAnimation(nowMs);
+    if (needMainUpdate && hwnd_ != nullptr && IsWindow(hwnd_)) {
         UpdateWindow(hwnd_);
+    } else if (timelineChart_ != nullptr && IsWindow(timelineChart_)) {
+        UpdateWindow(timelineChart_);
     }
 }
 
@@ -875,11 +878,12 @@ void SettingsWindow::PaintSidebar(HWND sidebarHwnd, HDC hdc) {
             const wchar_t* glyph;
             const wchar_t* label;
         };
-        const NavSpec specs[5] = {
+        const NavSpec specs[] = {
             { kTabGeneral, L"\uE713", L"全般" },
             { kTabAutoNd, L"\uE706", L"オート ND" },
             { kTabTimeline, L"\uE9D2", L"タイムライン" },
             { kTabAppRules, L"\uE71D", L"アプリ別ルール" },
+            { kTabPowerSave, L"\uE708", L"省エネ" },
             { kTabAbout, L"\uE946", L"NDGlass について" },
         };
 
@@ -1466,7 +1470,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
     const int paneX = margin + navW + navGap;
     const int paneY = Scale(12);
     const int paneW = Scale(472);
-    const int paneH = Scale(414);
+    const int paneH = Scale(484);
     contentPaneRect_ = RECT{ paneX, paneY, paneX + paneW, paneY + paneH };
 
     // 左サイドバー
@@ -1613,6 +1617,8 @@ void SettingsWindow::CreateControls(HWND hwnd) {
     CreateAutoNdTabControls(hwnd, pageX, pageY, pageW);
     CreateTimelineTabControls(hwnd, pageX, pageY, pageW);
     CreateAppRulesTabControls(hwnd, pageX, pageY, pageW);
+    CreatePowerSaveTabControls(hwnd, pageX, pageY, pageW);
+    UpdatePowerSaveUi();
 
     // ========================================================================
     // タブ 4: NDGlass について（UClock の「UClock について」と完全同一の 3 段構成）
@@ -1814,6 +1820,7 @@ void SettingsWindow::SetActiveTabControlsVisible(bool visible) {
     const int autoCmd = (visible && activeTab_ == kTabAutoNd) ? SW_SHOW : SW_HIDE;
     const int timelineCmd = (visible && activeTab_ == kTabTimeline) ? SW_SHOW : SW_HIDE;
     const int appRuleCmd = (visible && activeTab_ == kTabAppRules) ? SW_SHOW : SW_HIDE;
+    const int powerSaveCmd = (visible && activeTab_ == kTabPowerSave) ? SW_SHOW : SW_HIDE;
     const int aboutCmd = (visible && activeTab_ == kTabAbout) ? SW_SHOW : SW_HIDE;
     for (HWND h : generalControls_) {
         ShowWindow(h, genCmd);
@@ -1826,6 +1833,9 @@ void SettingsWindow::SetActiveTabControlsVisible(bool visible) {
     }
     for (HWND h : appRuleControls_) {
         ShowWindow(h, appRuleCmd);
+    }
+    for (HWND h : powerSaveControls_) {
+        ShowWindow(h, powerSaveCmd);
     }
     for (HWND h : aboutControls_) {
         ShowWindow(h, aboutCmd);
@@ -1867,9 +1877,14 @@ void SettingsWindow::SyncAutoNdLiveTimer() {
 void SettingsWindow::SwitchTab(int tabIndex, bool animate) {
     const int targetTab = ClampInt(tabIndex, kTabGeneral, kTabAbout);
     const bool tabChanged = (targetTab != activeTab_);
+    if (tabChanged && activeTab_ == kTabTimeline) {
+        CommitSolarCoordsFromInputs();
+    } else if (tabChanged && activeTab_ == kTabPowerSave) {
+        CommitPowerSaveFromControls(true);
+    }
 
-    // ユーザーデータ保護のため、既定に戻すは「全般」「オート ND」タブのみ有効化
-    const bool canResetTab = (targetTab == kTabGeneral || targetTab == kTabAutoNd);
+    // ユーザーデータ保護のため、既定に戻すは「全般」「オート ND」「省エネ」タブのみ有効化
+    const bool canResetTab = (targetTab == kTabGeneral || targetTab == kTabAutoNd || targetTab == kTabPowerSave);
     EnableWindow(btnResetDefaults_, canResetTab ? TRUE : FALSE);
 
     if (animate && tabChanged) {
@@ -1894,6 +1909,8 @@ void SettingsWindow::SwitchTab(int tabIndex, bool animate) {
             RefreshAutoNdLiveMeter();
         } else if (activeTab_ == kTabTimeline) {
             UpdateTimelineUi();
+        } else if (activeTab_ == kTabPowerSave) {
+            UpdatePowerSaveUi();
         }
         SyncAutoNdLiveTimer();
 
@@ -1916,6 +1933,8 @@ void SettingsWindow::SwitchTab(int tabIndex, bool animate) {
         RefreshAutoNdLiveMeter();
     } else if (activeTab_ == kTabTimeline) {
         UpdateTimelineUi();
+    } else if (activeTab_ == kTabPowerSave) {
+        UpdatePowerSaveUi();
     }
     SyncAutoNdLiveTimer();
     SetActiveTabControlsVisible(true);
@@ -2010,6 +2029,14 @@ void SettingsWindow::HandleMinSliderReleased(int candidateMin) {
 
 void SettingsWindow::HandleResetDefaults() {
     if (activeTab_ == kTabAppRules || activeTab_ == kTabTimeline || activeTab_ == kTabAbout) {
+        return;
+    }
+    if (activeTab_ == kTabPowerSave) {
+        currentIdleDim_ = IdleDimSettings{};
+        UpdatePowerSaveUi();
+        if (callbacks_.onCommitIdleDim) {
+            callbacks_.onCommitIdleDim(currentIdleDim_);
+        }
         return;
     }
     if (activeTab_ == kTabAutoNd) {
@@ -2211,7 +2238,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
             if (wParam == kTimelineClockTimerId) {
                 if (activeTab_ == kTabTimeline && !paneFading_) {
-                    UpdateTimelineUi();
+                    RefreshTimelineClockIfNeeded();
                 }
                 return 0;
             }
@@ -2236,6 +2263,13 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 }
                 if (paneFading_) {
                     FinishRightPaneTransition();
+                }
+                if (timelineAnimating_) {
+                    timelineAnimCur_ = timelineAnimTarget_;
+                    timelineAnimating_ = false;
+                    if (timelineChart_ != nullptr) {
+                        InvalidateRect(timelineChart_, nullptr, FALSE);
+                    }
                 }
             }
             break;
@@ -2362,15 +2396,19 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     if (callbacks_.onCommitAutoNd) {
                         callbacks_.onCommitAutoNd(currentAutoNd_);
                     }
-                    RefreshAutoNdLiveMeter();
+                    suppressControlEvents_ = true;
+                    UpdateAutoNdUi();
+                    suppressControlEvents_ = false;
                     return 0;
 
                 case kIdChkAutoNdLearn:
                     currentAutoNd_.learnFromWheel = (SendMessageW(chkAutoNdLearn_, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                    EnableWindow(chkAutoNdLearnTime_, currentAutoNd_.learnFromWheel ? TRUE : FALSE);
                     if (callbacks_.onCommitAutoNd) {
                         callbacks_.onCommitAutoNd(currentAutoNd_);
                     }
+                    suppressControlEvents_ = true;
+                    UpdateAutoNdUi();
+                    suppressControlEvents_ = false;
                     return 0;
 
                 case kIdChkAutoNdLearnTime:
@@ -2391,12 +2429,12 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
                 case kIdChkAutoNdSched:
                     currentAutoNd_.scheduleEnabled = (SendMessageW(chkAutoNdSched_, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                    EnableWindow(cmbAutoNdStart_, currentAutoNd_.scheduleEnabled ? TRUE : FALSE);
-                    EnableWindow(cmbAutoNdEnd_, currentAutoNd_.scheduleEnabled ? TRUE : FALSE);
                     if (callbacks_.onCommitAutoNd) {
                         callbacks_.onCommitAutoNd(currentAutoNd_);
                     }
-                    RefreshAutoNdLiveMeter();
+                    suppressControlEvents_ = true;
+                    UpdateAutoNdUi();
+                    suppressControlEvents_ = false;
                     return 0;
 
                 case kIdCmbAutoNdStart:
@@ -2440,7 +2478,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 case kIdBtnAutoNdResetLearn:
                     if (MessageBoxW(
                             hwnd,
-                            L"オート ND の学習データ（ベース光量・学習回数・時間帯カーブ）を既定値へリセットしますか？",
+                            L"オート ND の学習データ（基本光量・学習回数・時間帯カーブ）を既定値へリセットしますか？",
                             L"NDGlass",
                             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES &&
                         callbacks_.onResetAutoNdLearning) {
@@ -2478,11 +2516,72 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     }
                     return 0;
 
+                case kIdChkTimelineSolar:
+                    currentAutoNd_.seasonalSolarEnabled = (SendMessageW(chkTimelineSolar_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    UpdateTimelineUi();
+                    UpdateAutoNdTargetDisplay();
+                    if (callbacks_.onCommitAutoNd) {
+                        callbacks_.onCommitAutoNd(currentAutoNd_);
+                    }
+                    return 0;
+
+                case kIdCmbTimelineSolarCity:
+                    if (HIWORD(wParam) == CBN_SELCHANGE) {
+                        const LRESULT sel = SendMessageW(cmbTimelineSolarCity_, CB_GETCURSEL, 0, 0);
+                        if (sel >= 0 && sel <= kSolarPresetCustom) {
+                            currentAutoNd_.solarPresetIndex = static_cast<int>(sel);
+                            if (sel < kSolarPresetCount) {
+                                const SolarCityPreset* presets = GetSolarCityPresets();
+                                currentAutoNd_.solarLatitude = presets[sel].latitudeDeg;
+                                currentAutoNd_.solarLongitude = presets[sel].longitudeDeg;
+                            }
+                            UpdateTimelineUi();
+                            UpdateAutoNdTargetDisplay();
+                            if (callbacks_.onCommitAutoNd) {
+                                callbacks_.onCommitAutoNd(currentAutoNd_);
+                            }
+                        }
+                    }
+                    return 0;
+
+                case kIdEdtTimelineSolarLat:
+                case kIdEdtTimelineSolarLon:
+                    if (HIWORD(wParam) == EN_KILLFOCUS) {
+                        CommitSolarCoordsFromInputs();
+                    }
+                    return 0;
+
+                case kIdChkIdleDimEnabled:
+                case kIdChkIdleDimSkipAudio:
+                    CommitPowerSaveFromControls(true);
+                    return 0;
+
+                case kIdCmbIdleDimTimeout:
+                    if (HIWORD(wParam) == CBN_SELCHANGE) {
+                        CommitPowerSaveFromControls(true);
+                    }
+                    return 0;
+
+                case kIdEdtIdleDimBrightness:
+                    if (HIWORD(wParam) == EN_CHANGE) {
+                        CommitPowerSaveFromControls(false);
+                    } else if (HIWORD(wParam) == EN_KILLFOCUS) {
+                        CommitPowerSaveFromControls(true);
+                    }
+                    return 0;
+
                 case kIdChkAppRulesEnabled:
                     currentAppRulesEnabled_ = (SendMessageW(chkAppRulesEnabled_, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     RefreshAppRulesList();
                     if (callbacks_.onCommitAppRules) {
                         callbacks_.onCommitAppRules(currentAppRulesEnabled_, currentAppRules_);
+                    }
+                    return 0;
+
+                case kIdChkShowAppRuleInMenu:
+                    currentShowAppRuleInMenu_ = (SendMessageW(chkShowAppRuleInMenu_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    if (callbacks_.onCommitShowAppRuleInMenu) {
+                        callbacks_.onCommitShowAppRuleInMenu(currentShowAppRuleInMenu_);
                     }
                     return 0;
 
@@ -2493,6 +2592,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         HandleAppRuleProcSelectionChanged();
                     } else if (HIWORD(wParam) == CBN_EDITCHANGE) {
                         pendingEditAppId_.clear();
+                        UpdateAppRuleEditorControls();
                     }
                     return 0;
 
@@ -2507,7 +2607,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     return 0;
 
                 case kIdBtnAppRuleDelete:
-                    if (appRuleEditingIndex_ >= 0) {
+                    if (appRuleEditingIndex_ >= 0 || HasAppRuleProcInput()) {
                         CancelEditAppRule(true);
                     } else {
                         DeleteSelectedAppRule();
@@ -2547,14 +2647,29 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     return 0;
 
                 case IDCANCEL:
-                    if (activeTab_ == kTabAppRules && appRuleEditingIndex_ >= 0) {
-                        CancelEditAppRule(true);
-                        return 0;
+                    if (activeTab_ == kTabAppRules) {
+                        if (appRuleEditingIndex_ >= 0 || HasAppRuleProcInput()) {
+                            CancelEditAppRule(true);
+                            return 0;
+                        }
+                        if (appRuleSelectedIndex_ >= 0) {
+                            appRuleSelectedIndex_ = -1;
+                            UpdateAppRuleEditorControls();
+                            if (listAppRules_ != nullptr) {
+                                InvalidateRect(listAppRules_, nullptr, FALSE);
+                            }
+                            return 0;
+                        }
                     }
                     DestroyWindow(hwnd);
                     return 0;
 
                 case kIdBtnClose:
+                    if (activeTab_ == kTabTimeline) {
+                        CommitSolarCoordsFromInputs();
+                    } else if (activeTab_ == kTabPowerSave) {
+                        CommitPowerSaveFromControls(true);
+                    }
                     DestroyWindow(hwnd);
                     return 0;
 
@@ -2594,7 +2709,9 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             } else if (id == kIdAboutVersionLabel || id == kIdAboutDescLabel ||
                        ctrl == lblRangeHint_ ||
                        ctrl == lblAutoNdHint_ || ctrl == lblAutoNdLiveStatus_ ||
-                       ctrl == lblTimelineHint_ || ctrl == lblAppRuleHint_ ||
+                       ctrl == lblTimelineHint_ || ctrl == lblTimelineSolarTimes_ || ctrl == lblTimelineStats_ ||
+                       ctrl == lblAppRuleHint_ ||
+                       ctrl == lblIdleDimHint_ ||
                        ctrl == lblUpdateStatus_ || ctrl == lblIniHint_) {
                 SetTextColor(hdc, RGB(96, 96, 96));
             } else {
@@ -2604,6 +2721,11 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         }
 
         case WM_CLOSE:
+            if (activeTab_ == kTabTimeline) {
+                CommitSolarCoordsFromInputs();
+            } else if (activeTab_ == kTabPowerSave) {
+                CommitPowerSaveFromControls(true);
+            }
             DestroyWindow(hwnd);
             return 0;
 
@@ -2647,6 +2769,9 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             navIndicatorInit_ = false;
             navAnimating_ = false;
             paneFading_ = false;
+            timelineAnimInit_ = false;
+            timelineAnimating_ = false;
+            lastTimelineClockKey_ = -1;
             if (uiFont_ != nullptr) { DeleteObject(uiFont_); uiFont_ = nullptr; }
             if (boldFont_ != nullptr) { DeleteObject(boldFont_); boldFont_ = nullptr; }
             if (helpFont_ != nullptr) { DeleteObject(helpFont_); helpFont_ = nullptr; }
@@ -2660,6 +2785,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             autoNdControls_.clear();
             timelineControls_.clear();
             appRuleControls_.clear();
+            powerSaveControls_.clear();
             aboutControls_.clear();
             hwnd_ = nullptr;
             sidebarHwnd_ = nullptr;

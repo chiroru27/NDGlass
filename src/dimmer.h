@@ -78,6 +78,12 @@ public:
     bool IsAppRuleOverridden() const { return appRuleOverridePercent_ >= 0; }
     int GetAppRuleOverridePercent() const { return appRuleOverridePercent_; }
 
+    // 無操作（アイドル）時の一時減光（-1 で解除、元の明るさより明るくならない・安全下限を厳守）
+    bool SetIdleDim(int percent, double durationMs = 600.0);
+    bool ClearIdleDim(double durationMs = 220.0);
+    bool IsIdleDimmed() const { return idleDimPercent_ >= 0; }
+    int GetIdleDimPercent() const { return idleDimPercent_; }
+
     // 緊急解除・リセット用: 上限設定に関わらず無条件で 100% へ戻す（緊急時は animate=false で即時 0ms）
     bool Reset(bool animate = false);
 
@@ -95,13 +101,16 @@ public:
     int GetMinGainPercent() const { return minGainPercent_; }
     int GetMaxGainPercent() const { return maxGainPercent_; }
 
-    // 目標として設定されている実効明るさ (%) を返す（一時 OFF／フルスクリーン一時解除中は 100、アプリ別ルール時はその指定値）
+    // 目標として設定されている実効明るさ (%) を返す（一時 OFF／フルスクリーン一時解除中は 100、アプリ別ルール・アイドル時はその指定値）
     int GetEffectiveGainPercent() const {
         if (!enabled_ || temporaryBypass_) {
             return kHardMaxGainPercent;
         }
         if (appRuleOverridePercent_ >= 0) {
             return appRuleOverridePercent_;
+        }
+        if (idleDimPercent_ >= 0) {
+            return (idleDimPercent_ < gainPercent_) ? idleDimPercent_ : gainPercent_;
         }
         return gainPercent_;
     }
@@ -121,6 +130,7 @@ private:
     bool enabled_ = true;
     bool temporaryBypass_ = false;
     int appRuleOverridePercent_ = -1;
+    int idleDimPercent_ = -1;
     bool smoothTransition_ = true;
     int minGainPercent_ = kDefaultMinGainPercent;
     int maxGainPercent_ = kDefaultMaxGainPercent;

@@ -30,6 +30,7 @@ constexpr wchar_t kIniKeySmooth[] = L"SmoothTransition";
 constexpr wchar_t kIniKeyFullscreenBypass[] = L"FullscreenBypass";
 constexpr wchar_t kIniKeyTrayIconStyle[] = L"TrayIconStyle";
 constexpr wchar_t kIniKeyAppRulesEnabled[] = L"AppRulesEnabled";
+constexpr wchar_t kIniKeyShowAppRuleInContextMenu[] = L"ShowAppRuleInContextMenu";
 constexpr wchar_t kIniSectionAppRules[] = L"AppRules";
 constexpr wchar_t kIniKeyAppRulesCount[] = L"Count";
 constexpr wchar_t kIniKeyAutoNdEnabled[] = L"AutoNdEnabled";
@@ -42,6 +43,14 @@ constexpr wchar_t kIniKeyAutoNdTimeOffsets[] = L"AutoNdTimeOffsets";
 constexpr wchar_t kIniKeyAutoNdSchedEnabled[] = L"AutoNdScheduleEnabled";
 constexpr wchar_t kIniKeyAutoNdStartMin[] = L"AutoNdStartMinutes";
 constexpr wchar_t kIniKeyAutoNdEndMin[] = L"AutoNdEndMinutes";
+constexpr wchar_t kIniKeyAutoNdSolarEnabled[] = L"AutoNdSeasonalSolarEnabled";
+constexpr wchar_t kIniKeyAutoNdSolarPreset[] = L"AutoNdSolarPresetIndex";
+constexpr wchar_t kIniKeyAutoNdSolarLat[] = L"AutoNdSolarLatitude";
+constexpr wchar_t kIniKeyAutoNdSolarLon[] = L"AutoNdSolarLongitude";
+constexpr wchar_t kIniKeyIdleDimEnabled[] = L"IdleDimEnabled";
+constexpr wchar_t kIniKeyIdleDimTimeoutMin[] = L"IdleDimTimeoutMinutes";
+constexpr wchar_t kIniKeyIdleDimTargetPercent[] = L"IdleDimTargetPercent";
+constexpr wchar_t kIniKeyIdleDimSkipAudio[] = L"IdleDimSkipWhenAudioPlaying";
 
 constexpr wchar_t kStartupShortcutName[] = L"NDGlass.lnk";
 
@@ -299,6 +308,7 @@ bool EqualsConfig(const AppConfig& a, const AppConfig& b) {
         a.fullscreenBypass != b.fullscreenBypass ||
         a.trayIconStyle != b.trayIconStyle ||
         a.appRulesEnabled != b.appRulesEnabled ||
+        a.showAppRuleInContextMenu != b.showAppRuleInContextMenu ||
         a.appRules.size() != b.appRules.size() ||
         a.autoNd.enabled != b.autoNd.enabled ||
         a.autoNd.learnFromWheel != b.autoNd.learnFromWheel ||
@@ -308,7 +318,15 @@ bool EqualsConfig(const AppConfig& a, const AppConfig& b) {
         a.autoNd.learnedCount != b.autoNd.learnedCount ||
         a.autoNd.scheduleEnabled != b.autoNd.scheduleEnabled ||
         a.autoNd.startMinutes != b.autoNd.startMinutes ||
-        a.autoNd.endMinutes != b.autoNd.endMinutes) {
+        a.autoNd.endMinutes != b.autoNd.endMinutes ||
+        a.autoNd.seasonalSolarEnabled != b.autoNd.seasonalSolarEnabled ||
+        a.autoNd.solarPresetIndex != b.autoNd.solarPresetIndex ||
+        std::fabs(a.autoNd.solarLatitude - b.autoNd.solarLatitude) >= 0.0005 ||
+        std::fabs(a.autoNd.solarLongitude - b.autoNd.solarLongitude) >= 0.0005 ||
+        a.idleDim.enabled != b.idleDim.enabled ||
+        a.idleDim.timeoutMinutes != b.idleDim.timeoutMinutes ||
+        a.idleDim.targetPercent != b.idleDim.targetPercent ||
+        a.idleDim.skipWhenAudioPlaying != b.idleDim.skipWhenAudioPlaying) {
         return false;
     }
     for (size_t i = 0; i < a.appRules.size(); ++i) {
@@ -397,6 +415,19 @@ AppConfig SanitizeConfig(const AppConfig& input) {
     }
     safe.autoNd.startMinutes = (std::clamp(safe.autoNd.startMinutes, 0, 23 * 60 + 30) / 30) * 30;
     safe.autoNd.endMinutes = (std::clamp(safe.autoNd.endMinutes, 0, 23 * 60 + 30) / 30) * 30;
+    safe.autoNd.solarPresetIndex = std::clamp(safe.autoNd.solarPresetIndex, 0, kSolarPresetCustom);
+    safe.autoNd.solarLatitude = std::clamp(
+        std::isfinite(safe.autoNd.solarLatitude) ? std::round(safe.autoNd.solarLatitude * 1000.0) / 1000.0 : kDefaultSolarLatitude,
+        kMinSolarLatitude,
+        kMaxSolarLatitude
+    );
+    safe.autoNd.solarLongitude = std::clamp(
+        std::isfinite(safe.autoNd.solarLongitude) ? std::round(safe.autoNd.solarLongitude * 1000.0) / 1000.0 : kDefaultSolarLongitude,
+        kMinSolarLongitude,
+        kMaxSolarLongitude
+    );
+    safe.idleDim.timeoutMinutes = std::clamp(safe.idleDim.timeoutMinutes, kMinIdleDimTimeoutMinutes, kMaxIdleDimTimeoutMinutes);
+    safe.idleDim.targetPercent = std::clamp(safe.idleDim.targetPercent, kMinIdleDimTargetPercent, kMaxIdleDimTargetPercent);
     return safe;
 }
 
@@ -654,6 +685,9 @@ AppConfig LoadConfig() {
     const int appRulesEnabled = static_cast<int>(
         GetPrivateProfileIntW(kIniSection, kIniKeyAppRulesEnabled, 1, path.c_str())
     );
+    const int showAppRuleInContextMenu = static_cast<int>(
+        GetPrivateProfileIntW(kIniSection, kIniKeyShowAppRuleInContextMenu, 1, path.c_str())
+    );
     const int appRulesCount = static_cast<int>(
         GetPrivateProfileIntW(kIniSectionAppRules, kIniKeyAppRulesCount, 0, path.c_str())
     );
@@ -686,6 +720,28 @@ AppConfig LoadConfig() {
     const int autoNdEndMin = static_cast<int>(
         GetPrivateProfileIntW(kIniSection, kIniKeyAutoNdEndMin, kDefaultAutoNdEndMinutes, path.c_str())
     );
+    const int autoNdSolarEnabled = static_cast<int>(
+        GetPrivateProfileIntW(kIniSection, kIniKeyAutoNdSolarEnabled, 0, path.c_str())
+    );
+    const int autoNdSolarPreset = static_cast<int>(
+        GetPrivateProfileIntW(kIniSection, kIniKeyAutoNdSolarPreset, kDefaultSolarPresetIndex, path.c_str())
+    );
+    wchar_t solarLatBuf[32]{};
+    wchar_t solarLonBuf[32]{};
+    GetPrivateProfileStringW(kIniSection, kIniKeyAutoNdSolarLat, L"", solarLatBuf, ARRAYSIZE(solarLatBuf), path.c_str());
+    GetPrivateProfileStringW(kIniSection, kIniKeyAutoNdSolarLon, L"", solarLonBuf, ARRAYSIZE(solarLonBuf), path.c_str());
+    const int idleDimEnabled = static_cast<int>(
+        GetPrivateProfileIntW(kIniSection, kIniKeyIdleDimEnabled, 0, path.c_str())
+    );
+    const int idleDimTimeoutMin = static_cast<int>(
+        GetPrivateProfileIntW(kIniSection, kIniKeyIdleDimTimeoutMin, kDefaultIdleDimTimeoutMinutes, path.c_str())
+    );
+    const int idleDimTargetPct = static_cast<int>(
+        GetPrivateProfileIntW(kIniSection, kIniKeyIdleDimTargetPercent, kDefaultIdleDimTargetPercent, path.c_str())
+    );
+    const int idleDimSkipAudio = static_cast<int>(
+        GetPrivateProfileIntW(kIniSection, kIniKeyIdleDimSkipAudio, 1, path.c_str())
+    );
 
     config.minGainPercent = minGain;
     config.maxGainPercent = maxGain;
@@ -697,6 +753,7 @@ AppConfig LoadConfig() {
     config.fullscreenBypass = (fullscreenBypass != 0);
     config.trayIconStyle = ParseTrayIconStyle(trayStyleBuf);
     config.appRulesEnabled = (appRulesEnabled != 0);
+    config.showAppRuleInContextMenu = (showAppRuleInContextMenu != 0);
     config.appRules.clear();
     const int safeRuleCount = std::clamp(appRulesCount, 0, static_cast<int>(kMaxAppRules));
     for (int i = 0; i < safeRuleCount; ++i) {
@@ -720,6 +777,26 @@ AppConfig LoadConfig() {
     config.autoNd.scheduleEnabled = (autoNdSchedEnabled != 0);
     config.autoNd.startMinutes = autoNdStartMin;
     config.autoNd.endMinutes = autoNdEndMin;
+    config.autoNd.seasonalSolarEnabled = (autoNdSolarEnabled != 0);
+    config.autoNd.solarPresetIndex = autoNdSolarPreset;
+    if (solarLatBuf[0] != L'\0') {
+        wchar_t* endPtr = nullptr;
+        const double parsed = std::wcstod(solarLatBuf, &endPtr);
+        if (endPtr != solarLatBuf && std::isfinite(parsed)) {
+            config.autoNd.solarLatitude = parsed;
+        }
+    }
+    if (solarLonBuf[0] != L'\0') {
+        wchar_t* endPtr = nullptr;
+        const double parsed = std::wcstod(solarLonBuf, &endPtr);
+        if (endPtr != solarLonBuf && std::isfinite(parsed)) {
+            config.autoNd.solarLongitude = parsed;
+        }
+    }
+    config.idleDim.enabled = (idleDimEnabled != 0);
+    config.idleDim.timeoutMinutes = idleDimTimeoutMin;
+    config.idleDim.targetPercent = idleDimTargetPct;
+    config.idleDim.skipWhenAudioPlaying = (idleDimSkipAudio != 0);
 
     config = SanitizeConfig(config);
     if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -754,6 +831,7 @@ bool SaveConfig(const AppConfig& config, bool forceWrite) {
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyFullscreenBypass, safe.fullscreenBypass ? L"1" : L"0", path.c_str()) != FALSE);
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyTrayIconStyle, FormatTrayIconStyle(safe.trayIconStyle), path.c_str()) != FALSE);
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAppRulesEnabled, safe.appRulesEnabled ? L"1" : L"0", path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyShowAppRuleInContextMenu, safe.showAppRuleInContextMenu ? L"1" : L"0", path.c_str()) != FALSE);
     // 旧ルール残存を防ぐため [AppRules] セクションをクリアしてから書き直す
     WritePrivateProfileStringW(kIniSectionAppRules, nullptr, nullptr, path.c_str());
     ok &= (WritePrivateProfileStringW(kIniSectionAppRules, kIniKeyAppRulesCount, std::to_wstring(safe.appRules.size()).c_str(), path.c_str()) != FALSE);
@@ -774,6 +852,20 @@ bool SaveConfig(const AppConfig& config, bool forceWrite) {
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdSchedEnabled, safe.autoNd.scheduleEnabled ? L"1" : L"0", path.c_str()) != FALSE);
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdStartMin, std::to_wstring(safe.autoNd.startMinutes).c_str(), path.c_str()) != FALSE);
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdEndMin, std::to_wstring(safe.autoNd.endMinutes).c_str(), path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdSolarEnabled, safe.autoNd.seasonalSolarEnabled ? L"1" : L"0", path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdSolarPreset, std::to_wstring(safe.autoNd.solarPresetIndex).c_str(), path.c_str()) != FALSE);
+    {
+        wchar_t latStr[32]{};
+        wchar_t lonStr[32]{};
+        std::swprintf(latStr, ARRAYSIZE(latStr), L"%.3f", safe.autoNd.solarLatitude);
+        std::swprintf(lonStr, ARRAYSIZE(lonStr), L"%.3f", safe.autoNd.solarLongitude);
+        ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdSolarLat, latStr, path.c_str()) != FALSE);
+        ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyAutoNdSolarLon, lonStr, path.c_str()) != FALSE);
+    }
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyIdleDimEnabled, safe.idleDim.enabled ? L"1" : L"0", path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyIdleDimTimeoutMin, std::to_wstring(safe.idleDim.timeoutMinutes).c_str(), path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyIdleDimTargetPercent, std::to_wstring(safe.idleDim.targetPercent).c_str(), path.c_str()) != FALSE);
+    ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyIdleDimSkipAudio, safe.idleDim.skipWhenAudioPlaying ? L"1" : L"0", path.c_str()) != FALSE);
     if (ok) {
         g_lastPersistedConfig = safe;
         g_hasPersistedConfig = true;

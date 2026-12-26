@@ -2,6 +2,8 @@
 
 #include <windows.h>
 
+#include "solar_calc.h"
+
 #include <array>
 #include <memory>
 #include <string>
@@ -45,6 +47,7 @@ enum class AutoNdLiveState {
     PausedByReset,
     PausedByFullscreen,
     PausedByAppRule,
+    PausedByIdleDim,
     Running,
 };
 
@@ -55,11 +58,18 @@ struct AutoNdSettings {
     bool slowBrighten = true;
     int targetApl = kDefaultAutoNdTargetApl;
     int learnedCount = 0;
-    std::array<double, kAutoNdTimeSlotCount> timeOffsets{}; // 0, 3, 6, 9, 12, 15, 18, 21 時の補正値
+    std::array<double, kAutoNdTimeSlotCount> timeOffsets{}; // 0, 3, 6, 9, 12, 15, 18, 21 時の補正値（春分・秋分基準）
     bool scheduleEnabled = false;
     int startMinutes = kDefaultAutoNdStartMinutes; // 0..1410 (30 分刻み)
     int endMinutes = kDefaultAutoNdEndMinutes;     // 0..1410 (30 分刻み)
+    bool seasonalSolarEnabled = false;               // オフライン太陽計算で日の出・日の入りに季節追従するか
+    int solarPresetIndex = kDefaultSolarPresetIndex; // 0..7: 日本主要都市 / 8: カスタム緯度・経度
+    double solarLatitude = kDefaultSolarLatitude;    // カスタム緯度 (-66.0 .. +66.0)
+    double solarLongitude = kDefaultSolarLongitude;  // カスタム経度 (-180.0 .. +180.0)
 };
+
+// 指定設定の当日の日の出・日の入り時刻を取得する（オフライン太陽計算）
+SolarTimes GetAutoNdSolarTimesToday(const AutoNdSettings& settings);
 
 // 指定時刻（0..1439 分）の時間帯オフセットを 8 点コサイン補間で算出する（learnTimeOfDay=false 時は 0.0）
 double ComputeAutoNdTimeOffsetAtMinute(const AutoNdSettings& settings, int minuteOfDay);
@@ -79,11 +89,17 @@ struct AutoNdTickResult {
     bool scheduleStateChanged = false;
 };
 
-// 最前面ウィンドウがモニター全体を覆うフルスクリーン表示か判定する（デスクトップ・タスクバー除外）
+// 最前面ウィンドウが Alt+Tab / タスクビュー / スタート等のシステムシェルオーバーレイか判定する
+bool IsTransientShellOverlayWindow(HWND hwnd);
+
+// 最前面ウィンドウがモニター全体を覆うフルスクリーン表示か判定する（デスクトップ・タスクバー・シェル UI 除外）
 bool IsForegroundWindowFullscreen(HWND* outHwnd = nullptr);
 
 // 最前面ウィンドウのアプリ自身が音声を出力中か WASAPI で判定する（Chrome 等の子プロセス対応）
 bool IsForegroundAppPlayingAudio(HWND fgHwnd);
+
+// システム全体で何らかの音声が再生中か WASAPI で軽量判定する（アイドルディミング例外用）
+bool IsSystemPlayingAudio();
 
 // 最前面ウィンドウのアプリ情報（アプリ別ルール判定用・HWND キャッシュ付き）
 struct ForegroundAppInfo {
@@ -108,6 +124,9 @@ struct RunningAppEntry {
 
 // 現在起動中のトップレベル可視ウィンドウのアプリ一覧を昇順・重複なしで取得する
 std::vector<RunningAppEntry> EnumerateRunningWindowApps();
+
+// トレイ右クリック時などに、タスクバーやシェル UI を除いた最前面ユーザーアプリを取得する
+bool QueryTopUserAppEntry(RunningAppEntry& outEntry);
 
 // プロセス名（小文字）に一致する起動中アプリの実行ファイルパスを検索する
 std::wstring FindRunningAppExecutablePath(const std::wstring& processNameLower);
@@ -214,6 +233,8 @@ private:
     bool manualAnchorActive_ = false;
     double manualAnchorRawP80_ = 0.0;
     ULONGLONG manualAnchorSetTick_ = 0;
+    int manualAnchorDriftStreak_ = 0;
+    ULONGLONG shellOverlayResumeTick_ = 0;
     bool pendingLearn_ = false;
     ULONGLONG pendingLearnAtTick_ = 0;
     int manualSessionStartGain_ = 100;

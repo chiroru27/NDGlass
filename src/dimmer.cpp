@@ -86,6 +86,8 @@ bool Dimmer::Initialize() {
 void Dimmer::Shutdown() {
     animating_ = false;
     temporaryBypass_ = false;
+    appRuleOverridePercent_ = -1;
+    idleDimPercent_ = -1;
 
     // ソフトウェアカーソル化していた場合は必ず元の設定へ復元する
     UpdateSoftwareCursor(false);
@@ -136,6 +138,7 @@ bool Dimmer::ApplyState(
     enabled_ = enabled;
     temporaryBypass_ = false;
     appRuleOverridePercent_ = -1;
+    idleDimPercent_ = -1;
 
     if (gainPercent_ < kHardMaxGainPercent) {
         lastNonFullGainPercent_ = gainPercent_;
@@ -161,6 +164,9 @@ bool Dimmer::SetLimits(int minGainPercent, int maxGainPercent, bool clampCurrent
     if (appRuleOverridePercent_ >= 0) {
         appRuleOverridePercent_ = std::clamp(appRuleOverridePercent_, minGainPercent_, kHardMaxGainPercent);
     }
+    if (idleDimPercent_ >= 0) {
+        idleDimPercent_ = std::clamp(idleDimPercent_, kHardMinGainPercent, kHardMaxGainPercent);
+    }
 
     return TransitionToPercent(GetEffectiveGainPercent(), true);
 }
@@ -171,6 +177,7 @@ bool Dimmer::SetGainPercent(int percent, bool animate, double durationOverrideMs
     enabled_ = true;
     temporaryBypass_ = false;
     appRuleOverridePercent_ = -1;
+    idleDimPercent_ = -1;
 
     if (gainPercent_ < kHardMaxGainPercent) {
         lastNonFullGainPercent_ = gainPercent_;
@@ -222,10 +229,11 @@ bool Dimmer::AdjustBySteps(int steps, int stepPercent) {
 }
 
 bool Dimmer::ToggleEnabled() {
-    if (temporaryBypass_ || appRuleOverridePercent_ >= 0) {
-        // 一時解除・アプリ別ルール適用中に手動トグルされた場合は、上書きを終えて元の暗さへ戻す
+    if (temporaryBypass_ || appRuleOverridePercent_ >= 0 || idleDimPercent_ >= 0) {
+        // 一時解除・アプリ別ルール・アイドル減光中に手動トグルされた場合は、上書きを終えて元の暗さへ戻す
         temporaryBypass_ = false;
         appRuleOverridePercent_ = -1;
+        idleDimPercent_ = -1;
         enabled_ = true;
         if (gainPercent_ >= kHardMaxGainPercent) {
             const int maxToggle = ComputeMaxToggleGainPercent(minGainPercent_, maxGainPercent_);
@@ -273,6 +281,24 @@ bool Dimmer::ClearAppRuleOverride(double durationMs) {
     return TransitionToPercent(GetEffectiveGainPercent(), true, durationMs);
 }
 
+bool Dimmer::SetIdleDim(int percent, double durationMs) {
+    // 省エネ減光は未操作時専用のため全般下限を下回れるが、絶対下限 1% は必ず守る
+    const int safePercent = std::clamp(percent, kHardMinGainPercent, kHardMaxGainPercent);
+    if (idleDimPercent_ == safePercent) {
+        return true;
+    }
+    idleDimPercent_ = safePercent;
+    return TransitionToPercent(GetEffectiveGainPercent(), true, durationMs);
+}
+
+bool Dimmer::ClearIdleDim(double durationMs) {
+    if (idleDimPercent_ < 0) {
+        return true;
+    }
+    idleDimPercent_ = -1;
+    return TransitionToPercent(GetEffectiveGainPercent(), true, durationMs);
+}
+
 bool Dimmer::Reset(bool animate) {
     if (gainPercent_ < kHardMaxGainPercent) {
         lastNonFullGainPercent_ = gainPercent_;
@@ -282,6 +308,7 @@ bool Dimmer::Reset(bool animate) {
     enabled_ = true;
     temporaryBypass_ = false;
     appRuleOverridePercent_ = -1;
+    idleDimPercent_ = -1;
     return TransitionToPercent(kHardMaxGainPercent, animate);
 }
 

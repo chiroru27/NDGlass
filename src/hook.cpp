@@ -70,11 +70,12 @@ LRESULT CALLBACK InputHook::LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM l
 
             RECT iconRect = {};
             if (SUCCEEDED(Shell_NotifyIconGetRect(&nii, &iconRect)) && PtInRect(&iconRect, ms->pt)) {
-                // フック内の処理遅延を避けるためメインウィンドウへ非同期通知し、ホイールイベントを消費する
+                // フック実行時点の Shift 押下状態を wParam へ載せて非同期通知（1% 微調整判定のズレを防止）
+                const bool shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
                 PostMessageW(
                     g_hookTargetHwnd,
                     g_hookWheelMessageId,
-                    0,
+                    shiftHeld ? 1 : 0,
                     static_cast<LPARAM>(ms->mouseData)
                 );
                 return 1;

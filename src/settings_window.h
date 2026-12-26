@@ -38,8 +38,12 @@ struct SettingsCallbacks {
     std::function<void(TrayIconStyle style)> onCommitTrayIconStyle;
     // アプリ別ルール（全体 ON/OFF とルール一覧）の反映と保存
     std::function<void(bool enabled, const std::vector<AppRule>& rules)> onCommitAppRules;
+    // コンテキストメニューへのアプリ別ルール項目表示 ON/OFF の反映と保存
+    std::function<void(bool showInContextMenu)> onCommitShowAppRuleInMenu;
     // オート ND 設定の反映と保存
     std::function<void(const AutoNdSettings& settings)> onCommitAutoNd;
+    // 省エネ（無操作時自動ディミング）設定の反映と保存
+    std::function<void(const IdleDimSettings& settings)> onCommitIdleDim;
     // 現在の画面光量を即座に目標上限として学習する
     std::function<bool(AutoNdSettings& outUpdated)> onLearnAutoNdNow;
     // オート ND の学習データをリセットする
@@ -71,8 +75,10 @@ public:
         bool autoStartEnabled,
         TrayIconStyle trayIconStyle,
         bool appRulesEnabled,
+        bool showAppRuleInContextMenu,
         const std::vector<AppRule>& appRules,
         const AutoNdSettings& autoNdSettings,
+        const IdleDimSettings& idleDimSettings,
         SettingsCallbacks callbacks
     );
 
@@ -86,8 +92,10 @@ public:
         bool autoStartEnabled,
         TrayIconStyle trayIconStyle,
         bool appRulesEnabled,
+        bool showAppRuleInContextMenu,
         const std::vector<AppRule>& appRules,
-        const AutoNdSettings& autoNdSettings
+        const AutoNdSettings& autoNdSettings,
+        const IdleDimSettings& idleDimSettings
     );
 
     // 緊急解除ホットキーやアプリ終了時に、表示中の 5 秒確認ダイアログを安全キャンセルする
@@ -96,10 +104,13 @@ public:
     // 設定ウィンドウを閉じる
     void CloseIfOpen();
 
+    // 「アプリ別ルール」タブへ切り替え、指定アプリを編集モードまたは入力済み新規追加状態で開く
+    void OpenAppRuleTarget(const RunningAppEntry& target);
+
     bool IsOpen() const { return hwnd_ != nullptr && IsWindow(hwnd_) != FALSE; }
     bool IsConfirming() const { return confirmInProgress_; }
     HWND GetHwnd() const { return hwnd_; }
-    bool IsAnimating() const { return IsOpen() && (navAnimating_ || paneFading_); }
+    bool IsAnimating() const { return IsOpen() && (navAnimating_ || paneFading_ || timelineAnimating_); }
     void StepAllAnimations();
 
 private:
@@ -129,11 +140,15 @@ private:
     void CreateAutoNdTabControls(HWND hwnd, int pageX, int pageY, int pageW);
     void CreateTimelineTabControls(HWND hwnd, int pageX, int pageY, int pageW);
     void CreateAppRulesTabControls(HWND hwnd, int pageX, int pageY, int pageW);
+    void CreatePowerSaveTabControls(HWND hwnd, int pageX, int pageY, int pageW);
     void SetActiveTabControlsVisible(bool visible);
     void SwitchTab(int tabIndex, bool animate = true);
     void StartSidebarBarAnimation(int newTab, bool animate);
     void StepSidebarAnimation(double nowMs);
     void StepRightPaneAnimation(double nowMs);
+    void SyncTimelineAnimationTarget(bool animate);
+    void StepTimelineAnimation(double nowMs);
+    void RefreshTimelineClockIfNeeded();
     bool CaptureRightPaneSnapshot();
     void FinishRightPaneTransition();
 
@@ -143,14 +158,18 @@ private:
     void ApplyAutoNdSliderTarget(int desiredEffective);
     void UpdateAutoNdUi();
     void UpdateTimelineUi();
+    void CommitSolarCoordsFromInputs();
     void ExportTimelineProfile();
     void ImportTimelineProfile();
+    void UpdatePowerSaveUi();
+    void CommitPowerSaveFromControls(bool normalizeText = true);
     void RefreshAppRulesList();
     void RefreshRunningAppsDropdown();
     void HandleAppRuleProcSelectionChanged();
     void BeginEditAppRule(int index);
     void CancelEditAppRule(bool clearFields = true);
     void LoadSelectedAppRuleIntoEditor(int index);
+    bool HasAppRuleProcInput() const;
     void UpdateAppRuleEditorControls();
     void CommitAppRuleFromEditor();
     void DeleteSelectedAppRule();
@@ -284,15 +303,23 @@ private:
     HWND btnAutoNdResetLearn_ = nullptr;
     HWND lblAutoNdHint_ = nullptr;
 
-    // タブ 2: タイムライン（24 時間 EQ 学習カーブ・エクスポート／インポート）
+    // タブ 2: タイムライン（24 時間 EQ 学習カーブ・季節追従・エクスポート／インポート）
     std::vector<HWND> timelineControls_;
     HWND grpTimelineChart_ = nullptr;
     HWND lblTimelineHeader_ = nullptr;
     HWND timelineChart_ = nullptr;
     HWND lblTimelineHint_ = nullptr;
+    HWND grpTimelineSolar_ = nullptr;
+    HWND chkTimelineSolar_ = nullptr;
+    HWND lblTimelineSolarTimes_ = nullptr;
+    HWND lblTimelineSolarCity_ = nullptr;
+    HWND cmbTimelineSolarCity_ = nullptr;
+    HWND lblTimelineSolarLat_ = nullptr;
+    HWND edtTimelineSolarLat_ = nullptr;
+    HWND lblTimelineSolarLon_ = nullptr;
+    HWND edtTimelineSolarLon_ = nullptr;
     HWND grpTimelineSummary_ = nullptr;
     HWND lblTimelineStats_ = nullptr;
-    HWND lblTimelineTrend_ = nullptr;
     HWND btnTimelineExport_ = nullptr;
     HWND btnTimelineImport_ = nullptr;
     HWND btnTimelineResetCurve_ = nullptr;
@@ -300,6 +327,7 @@ private:
     // タブ 3: アプリ別ルール
     std::vector<HWND> appRuleControls_;
     HWND chkAppRulesEnabled_ = nullptr;
+    HWND chkShowAppRuleInMenu_ = nullptr;
     HWND grpAppRuleList_ = nullptr;
     HWND listAppRules_ = nullptr;
     HWND grpAppRuleEdit_ = nullptr;
@@ -316,7 +344,20 @@ private:
     HWND btnAppRuleDelete_ = nullptr;
     HWND lblAppRuleHint_ = nullptr;
 
-    // タブ 4: NDGlass について（UClock と同一の 3 段構成）
+    // タブ 4: 省エネ（無操作時の自動減光）
+    std::vector<HWND> powerSaveControls_;
+    HWND grpIdleDim_ = nullptr;
+    HWND chkIdleDimEnabled_ = nullptr;
+    HWND lblIdleDimTimeout_ = nullptr;
+    HWND cmbIdleDimTimeout_ = nullptr;
+    HWND lblIdleDimBrightness_ = nullptr;
+    HWND edtIdleDimBrightness_ = nullptr;
+    HWND udIdleDimBrightness_ = nullptr;
+    HWND lblIdleDimPercent_ = nullptr;
+    HWND chkIdleDimSkipAudio_ = nullptr;
+    HWND lblIdleDimHint_ = nullptr;
+
+    // タブ 5: NDGlass について（UClock と同一の 3 段構成）
     std::vector<HWND> aboutControls_;
     HWND picAboutIcon_ = nullptr;
     HWND lblAboutTitle_ = nullptr;
@@ -349,8 +390,10 @@ private:
     bool currentAutoStart_ = false;
     TrayIconStyle currentTrayStyle_ = TrayIconStyle::Original;
     bool currentAppRulesEnabled_ = true;
+    bool currentShowAppRuleInMenu_ = true;
     std::vector<AppRule> currentAppRules_;
     AutoNdSettings currentAutoNd_;
+    IdleDimSettings currentIdleDim_;
     double liveAutoNdApl_ = 0.0;
     bool liveAutoNdHasSample_ = false;
     AutoNdLiveState liveAutoNdState_ = AutoNdLiveState::Disabled;
@@ -374,6 +417,27 @@ private:
     int timelineHoverSlot_ = -1;
     double timelineDragOrigOffset_ = 0.0;
     bool timelineMouseTracking_ = false;
+    struct TimelineVisualState {
+        double targetApl = static_cast<double>(kDefaultAutoNdTargetApl);
+        std::array<double, kAutoNdTimeSlotCount> timeOffsets{};
+        double sunriseMin = 360.0;
+        double noonMin = 720.0;
+        double sunsetMin = 1080.0;
+        double solarAlpha = 0.0;
+        double nowMin = 0.0;
+        bool learnTimeOfDay = true;
+        bool scheduleEnabled = false;
+        int startMinutes = kDefaultAutoNdStartMinutes;
+        int endMinutes = kDefaultAutoNdEndMinutes;
+    };
+    bool timelineAnimInit_ = false;
+    bool timelineAnimating_ = false;
+    TimelineVisualState timelineAnimStart_{};
+    TimelineVisualState timelineAnimCur_{};
+    TimelineVisualState timelineAnimTarget_{};
+    double timelineAnimStartMs_ = 0.0;
+    double timelineAnimDurationMs_ = 280.0;
+    int64_t lastTimelineClockKey_ = -1;
     int appRuleSelectedIndex_ = -1;
     int appRuleHoverIndex_ = -1;
     int appRuleEditingIndex_ = -1;

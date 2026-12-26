@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(NDGlass VERSION 1.2.0 LANGUAGES CXX)
+project(NDGlass VERSION 1.3.0 LANGUAGES CXX)
 
 # C++17 を使用
 set(CMAKE_CXX_STANDARD 17)
@@ -22,6 +22,7 @@ add_executable(NDGlass WIN32
     src/main.cpp
     src/dimmer.cpp
     src/auto_nd.cpp
+    src/solar_calc.cpp
     src/config.cpp
     src/tray.cpp
     src/fluent_menu.cpp
@@ -33,6 +34,7 @@ add_executable(NDGlass WIN32
     src/settings/settings_tab_auto_nd.cpp
     src/settings/settings_tab_timeline.cpp
     src/settings/settings_tab_app_rules.cpp
+    src/settings/settings_tab_power_save.cpp
     src/NDGlass.rc
     src/NDGlass.manifest
 )

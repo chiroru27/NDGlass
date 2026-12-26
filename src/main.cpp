@@ -42,6 +42,9 @@ constexpr UINT_PTR kFullscreenBypassTimerId = 5;
 constexpr UINT kFullscreenBypassIntervalMs = 500;
 constexpr UINT_PTR kAppRuleTimerId = 6;
 constexpr UINT kAppRuleIntervalMs = 500;
+constexpr UINT_PTR kIdleDimTimerId = 7;
+constexpr UINT kIdleDimWaitIntervalMs = 1000;
+constexpr UINT kIdleDimWakeIntervalMs = 200;
 
 // 既存インスタンス制御・タッチパッド通知用のプライベートメッセージ
 constexpr UINT WM_APP_TRAY_TOUCHPAD_WHEEL = WM_APP + 3;
@@ -74,9 +77,14 @@ struct AppState {
     bool autoNdTimerActive = false;
     bool fullscreenTimerActive = false;
     bool appRuleTimerActive = false;
+    bool idleDimTimerActive = false;
+    UINT idleDimTimerIntervalMs = 0;
     std::wstring activeAppRuleName;
     HWND activeAppRuleHwnd = nullptr;
     HWND suppressedAppRuleHwnd = nullptr;
+    ndglass::RunningAppEntry lastContextMenuApp;
+    ndglass::RunningAppEntry lastNotifiedAppRule;
+    HICON balloonAppIcon = nullptr;
     bool pendingSingleClick = false;
     bool suppressNextLButtonUp = false;
     bool cleanedUp = false;
@@ -213,6 +221,93 @@ void SyncAppRuleTimer(HWND hwnd) {
     }
 }
 
+// 省エネ（無操作時の自動ディミング）が有効なときだけ軽量監視タイマーを稼働する（OFF 時は完全停止）
+void SyncIdleDimTimer(HWND hwnd) {
+    if (g_app == nullptr) {
+        return;
+    }
+    if (g_app->config.idleDim.enabled) {
+        const UINT desiredMs = g_app->dimmer.IsIdleDimmed() ? kIdleDimWakeIntervalMs : kIdleDimWaitIntervalMs;
+        if (!g_app->idleDimTimerActive || g_app->idleDimTimerIntervalMs != desiredMs) {
+            SetTimer(hwnd, kIdleDimTimerId, desiredMs, nullptr);
+            g_app->idleDimTimerActive = true;
+            g_app->idleDimTimerIntervalMs = desiredMs;
+        }
+    } else {
+        if (g_app->idleDimTimerActive) {
+            KillTimer(hwnd, kIdleDimTimerId);
+            g_app->idleDimTimerActive = false;
+            g_app->idleDimTimerIntervalMs = 0;
+        }
+        if (g_app->dimmer.IsIdleDimmed()) {
+            g_app->dimmer.ClearIdleDim(220.0);
+            SyncAnimationTimer(hwnd);
+            SyncTrayVisual();
+        }
+    }
+}
+
+// 無操作時間を軽量検知し、条件を満たせば省エネ減光を発動・操作再開時は速やかに復帰する
+void EvaluateIdleDimTick(HWND hwnd) {
+    if (g_app == nullptr || g_app->settingsWindow.IsConfirming()) {
+        return;
+    }
+    if (!g_app->config.idleDim.enabled) {
+        SyncIdleDimTimer(hwnd);
+        return;
+    }
+
+    LASTINPUTINFO lii{};
+    lii.cbSize = sizeof(lii);
+    if (GetLastInputInfo(&lii) == FALSE) {
+        return;
+    }
+    const LONG signedIdleDiff = static_cast<LONG>(GetTickCount() - lii.dwTime);
+    const DWORD idleMs = (signedIdleDiff > 0) ? static_cast<DWORD>(signedIdleDiff) : 0UL;
+    const DWORD thresholdMs = static_cast<DWORD>(g_app->config.idleDim.timeoutMinutes) * 60000UL;
+
+    // フィルター一時 OFF・フルスクリーン表示中・アプリ別ルール適用中は発動しない
+    const bool blocked =
+        !g_app->dimmer.IsEnabled() ||
+        g_app->dimmer.IsTemporaryBypassed() ||
+        g_app->dimmer.IsAppRuleOverridden() ||
+        ndglass::IsForegroundWindowFullscreen();
+
+    if (idleMs < thresholdMs || blocked) {
+        if (g_app->dimmer.IsIdleDimmed()) {
+            g_app->dimmer.ClearIdleDim(220.0);
+            SyncIdleDimTimer(hwnd);
+            SyncAnimationTimer(hwnd);
+            SyncTrayVisual();
+        }
+        return;
+    }
+
+    // 音声再生中は暗くしない（アイドル到達時のみ WASAPI 参照するため通常時 CPU 0%）
+    if (g_app->config.idleDim.skipWhenAudioPlaying && ndglass::IsSystemPlayingAudio()) {
+        if (g_app->dimmer.IsIdleDimmed()) {
+            g_app->dimmer.ClearIdleDim(220.0);
+            SyncIdleDimTimer(hwnd);
+            SyncAnimationTimer(hwnd);
+            SyncTrayVisual();
+        }
+        return;
+    }
+
+    // 省エネ減光は未操作時専用のため全般下限とは独立させ、絶対下限 1% のみでガードする
+    const int desiredTarget = std::clamp(
+        g_app->config.idleDim.targetPercent,
+        ndglass::kHardMinGainPercent,
+        ndglass::kHardMaxGainPercent
+    );
+    if (!g_app->dimmer.IsIdleDimmed() || g_app->dimmer.GetIdleDimPercent() != desiredTarget) {
+        g_app->dimmer.SetIdleDim(desiredTarget, 600.0);
+        SyncIdleDimTimer(hwnd);
+        SyncAnimationTimer(hwnd);
+        SyncTrayVisual();
+    }
+}
+
 // 指定ウィンドウに対してアプリ別ルールを評価・適用する
 void EvaluateAppRulesForWindow(HWND hwnd, HWND targetHwnd) {
     if (g_app == nullptr || g_app->settingsWindow.IsConfirming()) {
@@ -299,12 +394,13 @@ void EvaluateAppRulesTick(HWND hwnd) {
     if (g_app == nullptr || g_app->settingsWindow.IsConfirming()) {
         return;
     }
-    // NDGlass 自身（設定画面・トレイメニュー）が前面のときは直前の状態を維持してチラつきを防ぐ
+    // NDGlass 自身（設定画面・トレイメニュー）および Alt+Tab / タスクビュー等の一時シェル UI 表示中は
+    // 直前の適用状態・手動抑制状態を維持してチラつきや意図しない解除を防ぐ
     HWND rawFg = GetForegroundWindow();
     if (rawFg != nullptr) {
         DWORD fgPid = 0;
         GetWindowThreadProcessId(rawFg, &fgPid);
-        if (fgPid == GetCurrentProcessId()) {
+        if (fgPid == GetCurrentProcessId() || ndglass::IsTransientShellOverlayWindow(rawFg)) {
             return;
         }
     }
@@ -359,12 +455,13 @@ void SyncTrayVisual() {
         g_app->autoNd.IsActivelyRunning(),
         g_app->dimmer.IsTemporaryBypassed(),
         displayOverride,
-        g_app->activeAppRuleName
+        g_app->activeAppRuleName,
+        g_app->dimmer.IsIdleDimmed()
     );
 }
 
-// マウスホイール・タッチパッド共通のスクロール増減処理
-void ApplyWheelDelta(HWND hwnd, int delta) {
+// マウスホイール・タッチパッド共通のスクロール増減処理（Shift 押下時は 1% 刻み微調整）
+void ApplyWheelDelta(HWND hwnd, int delta, bool fineStep) {
     if (g_app == nullptr || g_app->settingsWindow.IsConfirming()) {
         return;
     }
@@ -378,9 +475,11 @@ void ApplyWheelDelta(HWND hwnd, int delta) {
         }
         SuppressActiveAppRuleIfNeeded();
         const int prevGain = g_app->dimmer.GetWheelBaseGainPercent();
-        g_app->dimmer.AdjustBySteps(steps, g_app->config.stepPercent);
+        const int stepPercent = fineStep ? 1 : g_app->config.stepPercent;
+        g_app->dimmer.AdjustBySteps(steps, stepPercent);
         const int newGain = g_app->dimmer.GetEffectiveGainPercent();
         g_app->autoNd.NotifyManualAdjustment(prevGain, newGain);
+        SyncIdleDimTimer(hwnd);
         SyncAnimationTimer(hwnd);
         SyncTrayVisual();
         ScheduleConfigSave(hwnd);
@@ -412,6 +511,7 @@ void ReloadConfigFromDisk(HWND hwnd) {
     SyncAutoNdTimer(hwnd);
     SyncFullscreenBypassTimer(hwnd);
     SyncAppRuleTimer(hwnd);
+    SyncIdleDimTimer(hwnd);
     EvaluateAppRulesTick(hwnd);
     SyncAnimationTimer(hwnd);
     g_app->settingsWindow.SyncValues(
@@ -423,8 +523,10 @@ void ReloadConfigFromDisk(HWND hwnd) {
         ndglass::IsAutoStartEnabled(),
         g_app->config.trayIconStyle,
         g_app->config.appRulesEnabled,
+        g_app->config.showAppRuleInContextMenu,
         g_app->config.appRules,
-        g_app->autoNd.GetSettings()
+        g_app->autoNd.GetSettings(),
+        g_app->config.idleDim
     );
     SyncTrayVisual();
     KillTimer(hwnd, kSaveConfigTimerId);
@@ -509,6 +611,12 @@ void OpenSettingsDialog(HWND mainHwnd) {
             PersistConfigNow(mainHwnd);
         }
     };
+    callbacks.onCommitShowAppRuleInMenu = [mainHwnd](bool showInContextMenu) {
+        if (g_app != nullptr) {
+            g_app->config.showAppRuleInContextMenu = showInContextMenu;
+            PersistConfigNow(mainHwnd);
+        }
+    };
     callbacks.onCommitAutoNd = [mainHwnd](const ndglass::AutoNdSettings& autoNdSettings) {
         if (g_app != nullptr) {
             g_app->config.autoNd = autoNdSettings;
@@ -516,6 +624,14 @@ void OpenSettingsDialog(HWND mainHwnd) {
             SyncAutoNdTimer(mainHwnd);
             SyncTrayVisual();
             PersistConfigNow(mainHwnd);
+        }
+    };
+    callbacks.onCommitIdleDim = [mainHwnd](const ndglass::IdleDimSettings& idleDimSettings) {
+        if (g_app != nullptr) {
+            g_app->config.idleDim = idleDimSettings;
+            SyncIdleDimTimer(mainHwnd);
+            EvaluateIdleDimTick(mainHwnd);
+            ScheduleConfigSave(mainHwnd);
         }
     };
     callbacks.onLearnAutoNdNow = [mainHwnd](ndglass::AutoNdSettings& outUpdated) -> bool {
@@ -557,6 +673,8 @@ void OpenSettingsDialog(HWND mainHwnd) {
             outState = ndglass::AutoNdLiveState::PausedByFullscreen;
         } else if (g_app->dimmer.IsAppRuleOverridden()) {
             outState = ndglass::AutoNdLiveState::PausedByAppRule;
+        } else if (g_app->dimmer.IsIdleDimmed()) {
+            outState = ndglass::AutoNdLiveState::PausedByIdleDim;
         } else {
             outState = ndglass::AutoNdLiveState::Running;
         }
@@ -596,8 +714,10 @@ void OpenSettingsDialog(HWND mainHwnd) {
         ndglass::IsAutoStartEnabled(),
         g_app->config.trayIconStyle,
         g_app->config.appRulesEnabled,
+        g_app->config.showAppRuleInContextMenu,
         g_app->config.appRules,
         g_app->autoNd.GetSettings(),
+        g_app->config.idleDim,
         std::move(callbacks)
     );
 }
@@ -625,6 +745,11 @@ void CleanupApp(HWND hwnd) {
         KillTimer(hwnd, kAppRuleTimerId);
         g_app->appRuleTimerActive = false;
     }
+    if (g_app->idleDimTimerActive) {
+        KillTimer(hwnd, kIdleDimTimerId);
+        g_app->idleDimTimerActive = false;
+        g_app->idleDimTimerIntervalMs = 0;
+    }
     KillTimer(hwnd, kSingleClickTimerId);
     g_app->pendingSingleClick = false;
     g_app->suppressNextLButtonUp = false;
@@ -635,6 +760,10 @@ void CleanupApp(HWND hwnd) {
     g_app->touchpad.Stop();
     g_app->hook.Uninstall();
     g_app->tray.Destroy();
+    if (g_app->balloonAppIcon != nullptr) {
+        DestroyIcon(g_app->balloonAppIcon);
+        g_app->balloonAppIcon = nullptr;
+    }
     // 必ず 1.0 (通常表示) と元のカーソル設定へ即時復元してから MagUninitialize() を実行
     g_app->dimmer.Shutdown();
 }
@@ -656,7 +785,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             const short delta = static_cast<short>(HIWORD(static_cast<DWORD>(lParam)));
-            ApplyWheelDelta(hwnd, static_cast<int>(delta));
+            const bool fineStep = (wParam != 0);
+            ApplyWheelDelta(hwnd, static_cast<int>(delta), fineStep);
             return 0;
         }
 
@@ -666,7 +796,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             g_app->lastTouchpadTick = GetTickCount64();
             const int delta = static_cast<int>(static_cast<INT_PTR>(lParam));
-            ApplyWheelDelta(hwnd, delta);
+            const bool fineStep = (wParam != 0);
+            ApplyWheelDelta(hwnd, delta, fineStep);
             return 0;
         }
 
@@ -702,6 +833,43 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     KillTimer(hwnd, kSingleClickTimerId);
                     g_app->pendingSingleClick = false;
                     const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
+                    ndglass::TrayQuickAppRuleInfo quickInfo{};
+                    HICON menuAppIcon = nullptr;
+                    g_app->lastContextMenuApp = ndglass::RunningAppEntry{};
+                    if (g_app->config.showAppRuleInContextMenu &&
+                        ndglass::QueryTopUserAppEntry(g_app->lastContextMenuApp) &&
+                        !g_app->lastContextMenuApp.processNameLower.empty()) {
+                        quickInfo.available = true;
+                        quickInfo.previewHwnd = g_app->lastContextMenuApp.sampleHwnd;
+                        quickInfo.displayName = !g_app->lastContextMenuApp.suggestedDisplay.empty()
+                            ? g_app->lastContextMenuApp.suggestedDisplay
+                            : g_app->lastContextMenuApp.processNameLower;
+                        for (const auto& rule : g_app->config.appRules) {
+                            if (rule.processName == g_app->lastContextMenuApp.processNameLower &&
+                                rule.appId == g_app->lastContextMenuApp.appIdLower) {
+                                quickInfo.alreadyRegistered = true;
+                                quickInfo.ruleEnabled = rule.enabled;
+                                if (!rule.displayName.empty()) {
+                                    quickInfo.displayName = rule.displayName;
+                                }
+                                break;
+                            }
+                        }
+
+                        // 最前面アプリの本物のスモールアイコンを取得（ウィンドウ優先 → 実行ファイルフォールバック）
+                        if (g_app->lastContextMenuApp.sampleHwnd != nullptr) {
+                            menuAppIcon = ndglass::ExtractWindowSmallIconCopy(g_app->lastContextMenuApp.sampleHwnd);
+                        }
+                        if (menuAppIcon == nullptr && !g_app->lastContextMenuApp.exePath.empty()) {
+                            SHFILEINFOW sfi{};
+                            if (SHGetFileInfoW(g_app->lastContextMenuApp.exePath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_SMALLICON) != 0) {
+                                menuAppIcon = sfi.hIcon;
+                            }
+                        }
+                        quickInfo.appIcon = menuAppIcon;
+                    }
+
                     g_app->tray.ShowContextMenu(
                         hwnd,
                         g_app->dimmer.GetEffectiveGainPercent(),
@@ -712,8 +880,22 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         g_app->autoNd.IsActivelyRunning(),
                         ndglass::IsAutoStartEnabled(),
                         shiftHeld,
-                        g_app->activeAppRuleName
+                        g_app->activeAppRuleName,
+                        quickInfo,
+                        g_app->dimmer.IsIdleDimmed()
                     );
+                    if (menuAppIcon != nullptr) {
+                        DestroyIcon(menuAppIcon);
+                    }
+                    break;
+                }
+
+                case NIN_BALLOONUSERCLICK: {
+                    if (!g_app->settingsWindow.IsConfirming() &&
+                        !g_app->lastNotifiedAppRule.processNameLower.empty()) {
+                        OpenSettingsDialog(hwnd);
+                        g_app->settingsWindow.OpenAppRuleTarget(g_app->lastNotifiedAppRule);
+                    }
                     break;
                 }
 
@@ -731,6 +913,128 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 case ndglass::kMenuCmdSettings:
                     OpenSettingsDialog(hwnd);
                     break;
+
+                case ndglass::kMenuCmdQuickAddAppRule: {
+                    const ndglass::RunningAppEntry target = g_app->lastContextMenuApp;
+                    if (target.processNameLower.empty()) {
+                        break;
+                    }
+                    bool exists = false;
+                    for (const auto& r : g_app->config.appRules) {
+                        if (r.processName == target.processNameLower && r.appId == target.appIdLower) {
+                            exists = true;
+                            break;
+                        }
+                    }
+                    if (exists || g_app->config.appRules.size() >= ndglass::kMaxAppRules) {
+                        OpenSettingsDialog(hwnd);
+                        g_app->settingsWindow.OpenAppRuleTarget(target);
+                        break;
+                    }
+
+                    ndglass::AppRule newRule;
+                    newRule.processName = target.processNameLower;
+                    newRule.appId = target.appIdLower;
+                    newRule.displayName = target.suggestedDisplay;
+                    newRule.exePath = target.exePath;
+                    newRule.trigger = ndglass::AppRuleTrigger::ForegroundMaximized;
+                    newRule.action = ndglass::AppRuleAction::Bypass100;
+                    newRule.brightnessPercent = ndglass::kHardMaxGainPercent;
+                    newRule.enabled = true;
+
+                    g_app->config.appRulesEnabled = true;
+                    g_app->config.appRules.push_back(newRule);
+                    g_app->suppressedAppRuleHwnd = nullptr;
+                    SyncAppRuleTimer(hwnd);
+                    EvaluateAppRulesForWindow(hwnd, target.sampleHwnd);
+                    PersistConfigNow(hwnd);
+
+                    if (g_app->settingsWindow.IsOpen()) {
+                        g_app->settingsWindow.SyncValues(
+                            g_app->dimmer.GetMinGainPercent(),
+                            g_app->dimmer.GetMaxGainPercent(),
+                            g_app->config.stepPercent,
+                            g_app->dimmer.IsSmoothTransitionEnabled(),
+                            g_app->config.fullscreenBypass,
+                            ndglass::IsAutoStartEnabled(),
+                            g_app->config.trayIconStyle,
+                            g_app->config.appRulesEnabled,
+                            g_app->config.showAppRuleInContextMenu,
+                            g_app->config.appRules,
+                            g_app->autoNd.GetSettings(),
+                            g_app->config.idleDim
+                        );
+                    }
+
+                    g_app->lastNotifiedAppRule = target;
+                    const std::wstring appLabel = !newRule.displayName.empty()
+                        ? newRule.displayName
+                        : newRule.processName;
+                    if (g_app->balloonAppIcon == nullptr) {
+                        g_app->balloonAppIcon = static_cast<HICON>(LoadImageW(
+                            g_app->hInstance,
+                            MAKEINTRESOURCEW(IDI_APP_ICON),
+                            IMAGE_ICON,
+                            GetSystemMetrics(SM_CXICON),
+                            GetSystemMetrics(SM_CYICON),
+                            LR_DEFAULTCOLOR
+                        ));
+                    }
+                    g_app->tray.ShowBalloonNotification(
+                        L"NDGlass",
+                        L"一時解除対象として " + appLabel + L" が追加されました。",
+                        g_app->balloonAppIcon
+                    );
+                    break;
+                }
+
+                case ndglass::kMenuCmdToggleTopAppRule: {
+                    const ndglass::RunningAppEntry target = g_app->lastContextMenuApp;
+                    if (target.processNameLower.empty()) {
+                        break;
+                    }
+                    bool changed = false;
+                    for (auto& r : g_app->config.appRules) {
+                        if (r.processName == target.processNameLower && r.appId == target.appIdLower) {
+                            r.enabled = !r.enabled;
+                            changed = true;
+                            break;
+                        }
+                    }
+                    if (changed) {
+                        g_app->suppressedAppRuleHwnd = nullptr;
+                        SyncAppRuleTimer(hwnd);
+                        EvaluateAppRulesForWindow(hwnd, target.sampleHwnd);
+                        PersistConfigNow(hwnd);
+                        if (g_app->settingsWindow.IsOpen()) {
+                            g_app->settingsWindow.SyncValues(
+                                g_app->dimmer.GetMinGainPercent(),
+                                g_app->dimmer.GetMaxGainPercent(),
+                                g_app->config.stepPercent,
+                                g_app->dimmer.IsSmoothTransitionEnabled(),
+                                g_app->config.fullscreenBypass,
+                                ndglass::IsAutoStartEnabled(),
+                                g_app->config.trayIconStyle,
+                                g_app->config.appRulesEnabled,
+                                g_app->config.showAppRuleInContextMenu,
+                                g_app->config.appRules,
+                                g_app->autoNd.GetSettings(),
+                                g_app->config.idleDim
+                            );
+                        }
+                    }
+                    break;
+                }
+
+                case ndglass::kMenuCmdOpenAppRuleDetails: {
+                    if (!g_app->settingsWindow.IsConfirming()) {
+                        OpenSettingsDialog(hwnd);
+                        if (!g_app->lastContextMenuApp.processNameLower.empty()) {
+                            g_app->settingsWindow.OpenAppRuleTarget(g_app->lastContextMenuApp);
+                        }
+                    }
+                    break;
+                }
 
                 case ndglass::kMenuCmdReset:
                     g_app->settingsWindow.CancelPendingConfirm(true);
@@ -757,8 +1061,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         ndglass::IsAutoStartEnabled(),
                         g_app->config.trayIconStyle,
                         g_app->config.appRulesEnabled,
+                        g_app->config.showAppRuleInContextMenu,
                         g_app->config.appRules,
-                        g_app->autoNd.GetSettings()
+                        g_app->autoNd.GetSettings(),
+                        g_app->config.idleDim
                     );
                     break;
                 }
@@ -775,8 +1081,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         next,
                         g_app->config.trayIconStyle,
                         g_app->config.appRulesEnabled,
+                        g_app->config.showAppRuleInContextMenu,
                         g_app->config.appRules,
-                        g_app->autoNd.GetSettings()
+                        g_app->autoNd.GetSettings(),
+                        g_app->config.idleDim
                     );
                     break;
                 }
@@ -880,7 +1188,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     const ndglass::AutoNdTickResult res = g_app->autoNd.Tick(
                         prevEffectiveGain,
                         g_app->dimmer.IsEnabled(),
-                        g_app->dimmer.IsTemporaryBypassed() || g_app->dimmer.IsAppRuleOverridden(),
+                        g_app->dimmer.IsTemporaryBypassed() || g_app->dimmer.IsAppRuleOverridden() || g_app->dimmer.IsIdleDimmed(),
                         g_app->dimmer.GetMinGainPercent(),
                         g_app->dimmer.GetMaxGainPercent()
                     );
@@ -907,8 +1215,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                 ndglass::IsAutoStartEnabled(),
                                 g_app->config.trayIconStyle,
                                 g_app->config.appRulesEnabled,
+                                g_app->config.showAppRuleInContextMenu,
                                 g_app->config.appRules,
-                                g_app->autoNd.GetSettings()
+                                g_app->autoNd.GetSettings(),
+                                g_app->config.idleDim
                             );
                         }
                     }
@@ -924,6 +1234,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             } else if (wParam == kAppRuleTimerId && g_app != nullptr) {
                 EvaluateAppRulesTick(hwnd);
+            } else if (wParam == kIdleDimTimerId && g_app != nullptr) {
+                EvaluateIdleDimTick(hwnd);
             }
             return 0;
         }
@@ -1139,6 +1451,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     SyncAutoNdTimer(hwnd);
     SyncFullscreenBypassTimer(hwnd);
     SyncAppRuleTimer(hwnd);
+    SyncIdleDimTimer(hwnd);
 
     // 3. タスクトレイアイコンを登録（起動アニメーション開始時は現在補間値から滑らかに追従）
     app.tray.SetStyle(app.config.trayIconStyle);
@@ -1184,7 +1497,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             return SUCCEEDED(Shell_NotifyIconGetRect(&nii, &rc)) && (PtInRect(&rc, pt) != FALSE);
         },
         [hwnd](int delta) {
-            PostMessageW(hwnd, WM_APP_TRAY_TOUCHPAD_WHEEL, 0, static_cast<LPARAM>(delta));
+            const bool shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+            PostMessageW(hwnd, WM_APP_TRAY_TOUCHPAD_WHEEL, shiftHeld ? 1 : 0, static_cast<LPARAM>(delta));
         }
     );
 

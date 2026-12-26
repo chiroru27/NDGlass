@@ -30,6 +30,20 @@ enum class AppRuleAction {
 constexpr size_t kMaxAppRules = 64;
 constexpr int kMinAppRuleBrightnessPercent = 10;
 
+constexpr int kDefaultIdleDimTimeoutMinutes = 5;
+constexpr int kDefaultIdleDimTargetPercent = 30;
+constexpr int kMinIdleDimTimeoutMinutes = 1;
+constexpr int kMaxIdleDimTimeoutMinutes = 60;
+constexpr int kMinIdleDimTargetPercent = 1;
+constexpr int kMaxIdleDimTargetPercent = 50;
+
+struct IdleDimSettings {
+    bool enabled = false;
+    int timeoutMinutes = kDefaultIdleDimTimeoutMinutes; // 無操作開始までの分数 (1..60)
+    int targetPercent = kDefaultIdleDimTargetPercent;   // 省エネ時の目標明るさ (1..50%)
+    bool skipWhenAudioPlaying = true;                   // 音声再生中は暗くしない
+};
+
 struct AppRule {
     std::wstring processName; // 小文字正規化済みの実行ファイル名（例: chrome.exe, msedge.exe）
     std::wstring appId;       // PWA / Store アプリ識別用の小文字 AppUserModelID（通常アプリは空）
@@ -52,8 +66,10 @@ struct AppConfig {
     bool fullscreenBypass = false;
     TrayIconStyle trayIconStyle = TrayIconStyle::Original;
     bool appRulesEnabled = true;
+    bool showAppRuleInContextMenu = true;
     std::vector<AppRule> appRules;
     AutoNdSettings autoNd;
+    IdleDimSettings idleDim;
 };
 
 // プロセス名（またはパス）を小文字の実行ファイル名へ正規化する（不正文字・区切り文字を除去）

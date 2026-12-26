@@ -174,7 +174,7 @@ void SettingsWindow::CreateAppRulesTabControls(HWND hwnd, int pageX, int pageY, 
     grpAppRuleList_ = addAppRule(CreateWindowExW(
         0, L"BUTTON", L"登録済みルール",
         WS_CHILD | BS_GROUPBOX,
-        gx, pageY + Scale(26), gw, Scale(142),
+        gx, pageY + Scale(28), gw, Scale(192),
         hwnd, nullptr, hInstance_, nullptr
     ));
     setFont(grpAppRuleList_, uiFont_);
@@ -182,15 +182,15 @@ void SettingsWindow::CreateAppRulesTabControls(HWND hwnd, int pageX, int pageY, 
     listAppRules_ = addAppRule(CreateWindowExW(
         0, kAppRuleListClass, L"",
         WS_CHILD | WS_TABSTOP,
-        gx + Scale(14), pageY + Scale(48), gw - Scale(28), Scale(110),
+        gx + Scale(14), pageY + Scale(50), gw - Scale(28), Scale(160),
         hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdListAppRules)), hInstance_, this
     ));
 
-    const int editY = pageY + Scale(174);
+    const int editY = pageY + Scale(228);
     grpAppRuleEdit_ = addAppRule(CreateWindowExW(
         0, L"BUTTON", L"ルールの追加",
         WS_CHILD | BS_GROUPBOX,
-        gx, editY, gw, Scale(214),
+        gx, editY, gw, Scale(210),
         hwnd, nullptr, hInstance_, nullptr
     ));
     setFont(grpAppRuleEdit_, uiFont_);
@@ -301,10 +301,19 @@ void SettingsWindow::CreateAppRulesTabControls(HWND hwnd, int pageX, int pageY, 
         0, L"STATIC",
         L"※ 指定した明るさが全般の下限を下回る場合は、全般の下限が優先されます。",
         WS_CHILD | SS_LEFT | SS_NOPREFIX,
-        ix, editY + Scale(188), gw - Scale(32), Scale(18),
+        ix, editY + Scale(185), gw - Scale(32), Scale(18),
         hwnd, nullptr, hInstance_, nullptr
     ));
     setFont(lblAppRuleHint_, helpFont_);
+
+    chkShowAppRuleInMenu_ = addAppRule(CreateWindowExW(
+        0, L"BUTTON", L"コンテキストメニューに追加する",
+        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
+        gx + Scale(4), pageY + Scale(444), gw - Scale(8), Scale(22),
+        hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdChkShowAppRuleInMenu)), hInstance_, nullptr
+    ));
+    setFont(chkShowAppRuleInMenu_, uiFont_);
+    SendMessageW(chkShowAppRuleInMenu_, BM_SETCHECK, currentShowAppRuleInMenu_ ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
 void SettingsWindow::PaintAppRuleList(HWND listHwnd, HDC hdc) {
@@ -826,6 +835,11 @@ LRESULT SettingsWindow::HandleAppRuleListMessage(HWND listHwnd, UINT msg, WPARAM
                     UpdateAppRuleEditorControls();
                     InvalidateRect(listHwnd, nullptr, FALSE);
                 }
+            } else if (y > Scale(26) && appRuleSelectedIndex_ != -1) {
+                // 一覧内の余白クリックで選択を解除する
+                appRuleSelectedIndex_ = -1;
+                UpdateAppRuleEditorControls();
+                InvalidateRect(listHwnd, nullptr, FALSE);
             }
             return 0;
         }
@@ -987,6 +1001,7 @@ void SettingsWindow::HandleAppRuleProcSelectionChanged() {
     if (edtAppRuleTitle_ != nullptr && IsWindow(edtAppRuleTitle_)) {
         SetWindowTextW(edtAppRuleTitle_, entry.suggestedDisplay.c_str());
     }
+    UpdateAppRuleEditorControls();
 }
 
 HICON SettingsWindow::GetOrLoadAppRuleIcon(const AppRule& rule) {
@@ -1116,6 +1131,7 @@ void SettingsWindow::CancelEditAppRule(bool clearFields) {
         const bool prevSuppress = suppressControlEvents_;
         suppressControlEvents_ = true;
         if (cmbAppRuleProc_ != nullptr) {
+            SendMessageW(cmbAppRuleProc_, CB_SETCURSEL, static_cast<WPARAM>(-1), 0);
             SetWindowTextW(cmbAppRuleProc_, L"");
         }
         if (edtAppRuleTitle_ != nullptr) {
@@ -1138,18 +1154,36 @@ void SettingsWindow::CancelEditAppRule(bool clearFields) {
     }
 }
 
+bool SettingsWindow::HasAppRuleProcInput() const {
+    if (cmbAppRuleProc_ == nullptr || !IsWindow(cmbAppRuleProc_)) {
+        return false;
+    }
+    if (SendMessageW(cmbAppRuleProc_, CB_GETCURSEL, 0, 0) != CB_ERR) {
+        return true;
+    }
+    wchar_t buf[260]{};
+    const int len = GetWindowTextW(cmbAppRuleProc_, buf, ARRAYSIZE(buf));
+    for (int i = 0; i < len; ++i) {
+        if (buf[i] != L' ' && buf[i] != L'\t') {
+            return true;
+        }
+    }
+    return false;
+}
+
 void SettingsWindow::UpdateAppRuleEditorControls() {
     if (hwnd_ == nullptr || !IsWindow(hwnd_)) {
         return;
     }
     const bool isEditing = (appRuleEditingIndex_ >= 0 &&
         static_cast<size_t>(appRuleEditingIndex_) < currentAppRules_.size());
+    const bool hasDraftInput = HasAppRuleProcInput();
 
     if (grpAppRuleEdit_ != nullptr) {
-        SetWindowTextW(grpAppRuleEdit_, isEditing ? L"ルールの編集" : L"ルールの追加");
+        SetWindowTextIfChanged(grpAppRuleEdit_, isEditing ? L"ルールの編集" : L"ルールの追加");
     }
     if (btnAppRuleSave_ != nullptr) {
-        SetWindowTextW(btnAppRuleSave_, isEditing ? L"更新" : L"追加");
+        SetWindowTextIfChanged(btnAppRuleSave_, isEditing ? L"更新" : L"追加");
     }
 
     const LRESULT actSel = (cmbAppRuleAction_ != nullptr)
@@ -1157,18 +1191,18 @@ void SettingsWindow::UpdateAppRuleEditorControls() {
         : 0;
     const bool isFixed = (actSel == 1);
     if (cmbAppRuleBrightness_ != nullptr) {
-        EnableWindow(cmbAppRuleBrightness_, isFixed ? TRUE : FALSE);
+        EnableWindowIfChanged(cmbAppRuleBrightness_, isFixed);
     }
 
     if (btnAppRuleDelete_ != nullptr) {
-        if (isEditing) {
-            SetWindowTextW(btnAppRuleDelete_, L"キャンセル");
-            EnableWindow(btnAppRuleDelete_, TRUE);
+        if (isEditing || hasDraftInput) {
+            SetWindowTextIfChanged(btnAppRuleDelete_, L"キャンセル");
+            EnableWindowIfChanged(btnAppRuleDelete_, true);
         } else {
-            SetWindowTextW(btnAppRuleDelete_, L"選択を削除");
+            SetWindowTextIfChanged(btnAppRuleDelete_, L"選択を削除");
             const bool canDelete = (appRuleSelectedIndex_ >= 0 &&
                 static_cast<size_t>(appRuleSelectedIndex_) < currentAppRules_.size());
-            EnableWindow(btnAppRuleDelete_, canDelete ? TRUE : FALSE);
+            EnableWindowIfChanged(btnAppRuleDelete_, canDelete);
         }
     }
 }
@@ -1329,9 +1363,7 @@ void SettingsWindow::DeleteSelectedAppRule() {
         appRuleEditingIndex_ -= 1;
     }
     currentAppRules_.erase(currentAppRules_.begin() + appRuleSelectedIndex_);
-    if (appRuleSelectedIndex_ >= static_cast<int>(currentAppRules_.size())) {
-        appRuleSelectedIndex_ = static_cast<int>(currentAppRules_.size()) - 1;
-    }
+    appRuleSelectedIndex_ = -1;
     if (deletedEditingRow) {
         CancelEditAppRule(true);
     }
@@ -1339,6 +1371,63 @@ void SettingsWindow::DeleteSelectedAppRule() {
     if (callbacks_.onCommitAppRules) {
         callbacks_.onCommitAppRules(currentAppRulesEnabled_, currentAppRules_);
     }
+}
+
+void SettingsWindow::OpenAppRuleTarget(const RunningAppEntry& target) {
+    if (hwnd_ == nullptr || !IsWindow(hwnd_) || target.processNameLower.empty()) {
+        return;
+    }
+    SwitchTab(kTabAppRules, false);
+    RefreshRunningAppsDropdown();
+    if (!target.exePath.empty()) {
+        runningAppPathMap_[target.processNameLower] = target.exePath;
+    }
+
+    // すでに登録済みのアプリなら該当行を選択して編集モードで開く
+    int existingIdx = -1;
+    for (size_t i = 0; i < currentAppRules_.size(); ++i) {
+        if (currentAppRules_[i].processName == target.processNameLower &&
+            currentAppRules_[i].appId == target.appIdLower) {
+            existingIdx = static_cast<int>(i);
+            break;
+        }
+    }
+
+    if (existingIdx >= 0) {
+        if (listAppRules_ != nullptr && IsWindow(listAppRules_)) {
+            RECT rc{};
+            GetClientRect(listAppRules_, &rc);
+            const int vis = (std::max)(1, (static_cast<int>(rc.bottom - rc.top) - Scale(26) - 2) / (std::max)(1, Scale(28)));
+            if (existingIdx < appRuleScrollOffset_) {
+                appRuleScrollOffset_ = existingIdx;
+            } else if (existingIdx >= appRuleScrollOffset_ + vis) {
+                appRuleScrollOffset_ = existingIdx - vis + 1;
+            }
+        }
+        BeginEditAppRule(existingIdx);
+        return;
+    }
+
+    // 未登録アプリなら新規追加欄へアプリ名・表示名・AppUserModelID を入力済みでセットする
+    CancelEditAppRule(true);
+    const bool prevSuppress = suppressControlEvents_;
+    suppressControlEvents_ = true;
+    pendingEditAppId_ = target.appIdLower;
+    const std::wstring procFieldText = !target.displayLabel.empty() ? target.displayLabel : target.processNameLower;
+    if (cmbAppRuleProc_ != nullptr) {
+        SetWindowTextW(cmbAppRuleProc_, procFieldText.c_str());
+    }
+    if (edtAppRuleTitle_ != nullptr) {
+        SetWindowTextW(edtAppRuleTitle_, target.suggestedDisplay.c_str());
+    }
+    if (cmbAppRuleTrigger_ != nullptr) {
+        SendMessageW(cmbAppRuleTrigger_, CB_SETCURSEL, 0, 0);
+    }
+    if (cmbAppRuleAction_ != nullptr) {
+        SendMessageW(cmbAppRuleAction_, CB_SETCURSEL, 0, 0);
+    }
+    suppressControlEvents_ = prevSuppress;
+    UpdateAppRuleEditorControls();
 }
 
 } // namespace ndglass

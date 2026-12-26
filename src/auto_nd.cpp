@@ -1,4 +1,5 @@
 #include "auto_nd.h"
+#include "fluent_menu.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -6,6 +7,7 @@
 
 #include <audiopolicy.h>
 #include <d3d11.h>
+#include <dwmapi.h>
 #include <dxgi1_2.h>
 #include <endpointvolume.h>
 #include <mmdeviceapi.h>
@@ -54,13 +56,13 @@ double SanitizeTimeOffsetValue(double v) {
     return (std::fabs(rounded) < 0.05) ? 0.0 : rounded;
 }
 
-// 1 日の経過分 (0..1439) から 3 時間刻み 8 点コサイン補間の前後スロットと重み (w0, w1) を計算する
-void ComputeTimeSlotWeights(int minuteOfDay, int& outIdx0, int& outIdx1, double& outW0, double& outW1) {
-    int normMin = minuteOfDay % (24 * 60);
-    if (normMin < 0) {
-        normMin += 24 * 60;
+// 1 日の経過分 (0..1440) から 3 時間刻み 8 点コサイン補間の前後スロットと重み (w0, w1) を計算する
+void ComputeTimeSlotWeights(double minuteOfDay, int& outIdx0, int& outIdx1, double& outW0, double& outW1) {
+    double normMin = std::fmod(minuteOfDay, 1440.0);
+    if (normMin < 0.0) {
+        normMin += 1440.0;
     }
-    const double pos = static_cast<double>(normMin) / 180.0; // 0.0 .. 8.0
+    const double pos = normMin / 180.0; // 0.0 .. 8.0
     const double floorPos = std::floor(pos);
     outIdx0 = static_cast<int>(floorPos) % kAutoNdTimeSlotCount;
     outIdx1 = (outIdx0 + 1) % kAutoNdTimeSlotCount;
@@ -97,11 +99,15 @@ void RebalanceTimeOffsetsToBase(AutoNdSettings& s) {
 
 // 現在時刻の前後スロットへ重み配分で delta を加算し、必要に応じて整数シフトで再平衡する
 void ApplyTimeOffsetDeltaAndRebalance(AutoNdSettings& s, int minuteOfDay, double delta) {
+    double evalMin = static_cast<double>(minuteOfDay);
+    if (s.seasonalSolarEnabled) {
+        evalMin = MapRealMinuteToEquinoxMinute(evalMin, GetAutoNdSolarTimesToday(s));
+    }
     int idx0 = 0;
     int idx1 = 0;
     double w0 = 1.0;
     double w1 = 0.0;
-    ComputeTimeSlotWeights(minuteOfDay, idx0, idx1, w0, w1);
+    ComputeTimeSlotWeights(evalMin, idx0, idx1, w0, w1);
     const double norm = (std::max)(0.25, w0 * w0 + w1 * w1);
 
     s.timeOffsets[static_cast<size_t>(idx0)] = SanitizeTimeOffsetValue(
@@ -259,15 +265,26 @@ bool CheckAudioSessionsForExe(IMMDeviceEnumerator* enumerator, const std::wstrin
 
 } // namespace
 
+SolarTimes GetAutoNdSolarTimesToday(const AutoNdSettings& settings) {
+    double lat = kDefaultSolarLatitude;
+    double lon = kDefaultSolarLongitude;
+    ResolveSolarCoordinates(settings.solarPresetIndex, settings.solarLatitude, settings.solarLongitude, lat, lon);
+    return ComputeTodaySolarTimes(lat, lon);
+}
+
 double ComputeAutoNdTimeOffsetAtMinute(const AutoNdSettings& settings, int minuteOfDay) {
     if (!settings.learnTimeOfDay) {
         return 0.0;
+    }
+    double evalMin = static_cast<double>(minuteOfDay);
+    if (settings.seasonalSolarEnabled) {
+        evalMin = MapRealMinuteToEquinoxMinute(evalMin, GetAutoNdSolarTimesToday(settings));
     }
     int idx0 = 0;
     int idx1 = 0;
     double w0 = 1.0;
     double w1 = 0.0;
-    ComputeTimeSlotWeights(minuteOfDay, idx0, idx1, w0, w1);
+    ComputeTimeSlotWeights(evalMin, idx0, idx1, w0, w1);
     const double o0 = SanitizeTimeOffsetValue(settings.timeOffsets[static_cast<size_t>(idx0)]);
     const double o1 = SanitizeTimeOffsetValue(settings.timeOffsets[static_cast<size_t>(idx1)]);
     return std::clamp(o0 * w0 + o1 * w1, -kMaxAutoNdTimeOffset, kMaxAutoNdTimeOffset);
@@ -282,27 +299,58 @@ int GetEffectiveAutoNdTargetApl(const AutoNdSettings& settings) {
     return std::clamp(static_cast<int>(std::lround(raw)), kMinAutoNdTargetApl, kMaxAutoNdTargetApl);
 }
 
-bool IsForegroundWindowFullscreen(HWND* outHwnd) {
-    if (outHwnd != nullptr) {
-        *outHwnd = nullptr;
-    }
-    HWND fg = GetForegroundWindow();
-    if (fg == nullptr || !IsWindowVisible(fg) || IsIconic(fg)) {
+bool IsTransientShellOverlayWindow(HWND hwnd) {
+    if (hwnd == nullptr) {
         return false;
     }
-    if (fg == GetDesktopWindow() || fg == GetShellWindow()) {
-        return false;
-    }
-
     wchar_t cls[128]{};
-    if (GetClassNameW(fg, cls, ARRAYSIZE(cls)) > 0) {
+    if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) <= 0) {
+        return false;
+    }
+    return (_wcsicmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
+            _wcsicmp(cls, L"MultitaskingViewFrame") == 0 ||
+            _wcsicmp(cls, L"TaskSwitcherWnd") == 0 ||
+            _wcsicmp(cls, L"TaskSwitcherOverlayWnd") == 0 ||
+            _wcsicmp(cls, L"ForegroundStaging") == 0 ||
+            _wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+            _wcsicmp(cls, L"Shell_InputSwitchTopLevelWindow") == 0 ||
+            _wcsicmp(cls, L"Shell_InputSwitchDismissOverlay") == 0 ||
+            _wcsicmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
+            _wcsicmp(cls, L"TaskListThumbnailWnd") == 0 ||
+            _wcsicmp(cls, L"ApplicationManager_DesktopShellWindow") == 0);
+}
+
+namespace {
+
+bool IsShellOrDesktopWindow(HWND hwnd) {
+    if (hwnd == nullptr || hwnd == GetDesktopWindow() || hwnd == GetShellWindow()) {
+        return true;
+    }
+    if (IsTransientShellOverlayWindow(hwnd)) {
+        return true;
+    }
+    wchar_t cls[128]{};
+    if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) > 0) {
         if (_wcsicmp(cls, L"Progman") == 0 ||
             _wcsicmp(cls, L"WorkerW") == 0 ||
             _wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
             _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
             _wcsicmp(cls, L"NotifyIconOverflowWindow") == 0) {
-            return false;
+            return true;
         }
+    }
+    return false;
+}
+
+} // namespace
+
+bool IsForegroundWindowFullscreen(HWND* outHwnd) {
+    if (outHwnd != nullptr) {
+        *outHwnd = nullptr;
+    }
+    HWND fg = GetForegroundWindow();
+    if (fg == nullptr || !IsWindowVisible(fg) || IsIconic(fg) || IsShellOrDesktopWindow(fg)) {
+        return false;
     }
 
     HMONITOR hMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
@@ -350,25 +398,58 @@ bool IsForegroundAppPlayingAudio(HWND fgHwnd) {
     return CheckAudioSessionsForExe(enumerator.Get(), fgExe);
 }
 
-namespace {
-
-bool IsShellOrDesktopWindow(HWND hwnd) {
-    if (hwnd == nullptr || hwnd == GetDesktopWindow() || hwnd == GetShellWindow()) {
-        return true;
+bool IsSystemPlayingAudio() {
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(CoCreateInstance(
+            __uuidof(MMDeviceEnumerator),
+            nullptr,
+            CLSCTX_ALL,
+            IID_PPV_ARGS(&enumerator))) ||
+        !enumerator) {
+        return false;
     }
-    wchar_t cls[128]{};
-    if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) > 0) {
-        if (_wcsicmp(cls, L"Progman") == 0 ||
-            _wcsicmp(cls, L"WorkerW") == 0 ||
-            _wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
-            _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
-            _wcsicmp(cls, L"NotifyIconOverflowWindow") == 0 ||
-            _wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0) {
+
+    ComPtr<IMMDevice> device;
+    if ((FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device)) || !device) &&
+        (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) || !device)) {
+        return false;
+    }
+
+    ComPtr<IAudioSessionManager2> mgr;
+    if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(mgr.GetAddressOf()))) ||
+        !mgr) {
+        return false;
+    }
+
+    ComPtr<IAudioSessionEnumerator> sessEnum;
+    if (FAILED(mgr->GetSessionEnumerator(&sessEnum)) || !sessEnum) {
+        return false;
+    }
+
+    int count = 0;
+    if (FAILED(sessEnum->GetCount(&count)) || count <= 0) {
+        return false;
+    }
+
+    for (int i = 0; i < count; ++i) {
+        ComPtr<IAudioSessionControl> ctrl;
+        if (FAILED(sessEnum->GetSession(i, &ctrl)) || !ctrl) {
+            continue;
+        }
+        AudioSessionState state = AudioSessionStateInactive;
+        if (FAILED(ctrl->GetState(&state)) || state != AudioSessionStateActive) {
+            continue;
+        }
+        ComPtr<IAudioMeterInformation> meter;
+        float peak = 0.0f;
+        if (SUCCEEDED(ctrl.As(&meter)) && meter && SUCCEEDED(meter->GetPeakValue(&peak)) && peak > 0.0005f) {
             return true;
         }
     }
     return false;
 }
+
+namespace {
 
 // エクスプローラーの通常フォルダウィンドウ（CabinetWClass）のみを許可し、デスクトップやシェル UI への誤反応を防ぐ
 bool IsExplorerFolderWindow(HWND hwnd) {
@@ -643,6 +724,96 @@ std::vector<RunningAppEntry> EnumerateRunningWindowApps() {
     return ctx.entries;
 }
 
+namespace {
+
+bool TryBuildUserAppEntryFromWindow(HWND hwnd, DWORD selfPid, RunningAppEntry& outEntry) {
+    if (hwnd == nullptr || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd) || IsShellOrDesktopWindow(hwnd)) {
+        return false;
+    }
+    if (GetWindow(hwnd, GW_OWNER) != nullptr) {
+        return false;
+    }
+    const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((exStyle & WS_EX_TOOLWINDOW) != 0) {
+        return false;
+    }
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return false;
+    }
+    const std::wstring cleanTitle = ReadWindowCleanTitle(hwnd);
+    if (cleanTitle.empty()) {
+        return false;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0 || pid == selfPid) {
+        return false;
+    }
+    const std::wstring fullPath = GetWindowAppFullPath(hwnd);
+    if (fullPath.empty()) {
+        return false;
+    }
+    const size_t slash = fullPath.find_last_of(L'\\');
+    const std::wstring lower = ToLowerAsciiCopy((slash != std::wstring::npos) ? fullPath.substr(slash + 1) : fullPath);
+    if (lower.empty() || lower == L"applicationframehost.exe") {
+        return false;
+    }
+    if (lower == L"explorer.exe" && !IsExplorerFolderWindow(hwnd)) {
+        return false;
+    }
+
+    const std::wstring rawAumid = GetWindowAppUserModelIdLower(hwnd);
+    if (IsDedicatedWebOrStoreAppId(rawAumid)) {
+        const std::wstring friendly = DeriveFriendlyAppName(cleanTitle);
+        const std::wstring label = friendly.empty() ? lower : (friendly + L" (" + lower + L")");
+        outEntry = RunningAppEntry{ lower, rawAumid, friendly, label, fullPath, hwnd };
+    } else {
+        outEntry = RunningAppEntry{ lower, L"", L"", lower, fullPath, hwnd };
+    }
+    return true;
+}
+
+} // namespace
+
+bool QueryTopUserAppEntry(RunningAppEntry& outEntry) {
+    outEntry = RunningAppEntry{};
+    const DWORD selfPid = GetCurrentProcessId();
+
+    // 最前面ウィンドウが通常アプリなら即採用（トレイ右クリックでタスクバーが前面の場合は Z オーダー走査へ）
+    if (TryBuildUserAppEntryFromWindow(GetForegroundWindow(), selfPid, outEntry)) {
+        return true;
+    }
+
+    struct TopCtx {
+        DWORD selfPid = 0;
+        bool found = false;
+        RunningAppEntry entry;
+    };
+    TopCtx ctx{ selfPid, false, {} };
+
+    EnumWindows(
+        [](HWND hwnd, LPARAM lParam) -> BOOL {
+            auto* c = reinterpret_cast<TopCtx*>(lParam);
+            if (c == nullptr) {
+                return FALSE;
+            }
+            if (TryBuildUserAppEntryFromWindow(hwnd, c->selfPid, c->entry)) {
+                c->found = true;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx)
+    );
+
+    if (ctx.found) {
+        outEntry = std::move(ctx.entry);
+        return true;
+    }
+    return false;
+}
+
 std::wstring FindRunningAppExecutablePath(const std::wstring& processNameLower) {
     if (processNameLower.empty()) {
         return {};
@@ -844,12 +1015,17 @@ void AutoNdController::ApplySettings(const AutoNdSettings& settings) {
     }
     safe.startMinutes = NormalizeScheduleMinutes(safe.startMinutes);
     safe.endMinutes = NormalizeScheduleMinutes(safe.endMinutes);
+    safe.solarPresetIndex = std::clamp(safe.solarPresetIndex, 0, kSolarPresetCustom);
+    safe.solarLatitude = std::clamp(std::isfinite(safe.solarLatitude) ? safe.solarLatitude : kDefaultSolarLatitude, kMinSolarLatitude, kMaxSolarLatitude);
+    safe.solarLongitude = std::clamp(std::isfinite(safe.solarLongitude) ? safe.solarLongitude : kDefaultSolarLongitude, kMinSolarLongitude, kMaxSolarLongitude);
     settings_ = safe;
 
     // 実効目標上限が変化したときやオート ND を OFF→ON へ戻したときは即座に新設定を画面へ効かせる
     if (GetEffectiveAutoNdTargetApl(safe) != prevEffectiveTarget || (!prevEnabled && safe.enabled)) {
         manualAnchorActive_ = false;
+        manualAnchorDriftStreak_ = 0;
         manualPauseUntilTick_ = 0;
+        shellOverlayResumeTick_ = 0;
         emergencyPaused_ = false;
         pendingLearn_ = false;
         hasManualSessionStart_ = false;
@@ -910,6 +1086,7 @@ void AutoNdController::NotifyManualAdjustment(int prevEffectiveGain, int newEffe
         manualAnchorActive_ = true;
         manualAnchorRawP80_ = lastRawP80_;
         manualAnchorSetTick_ = now;
+        manualAnchorDriftStreak_ = 0;
     }
     autoDimActive_ = false;
 
@@ -926,13 +1103,17 @@ void AutoNdController::NotifyEmergencyReset() {
     pendingLearn_ = false;
     hasManualSessionStart_ = false;
     manualAnchorActive_ = false;
+    manualAnchorDriftStreak_ = 0;
     manualPauseUntilTick_ = 0;
+    shellOverlayResumeTick_ = 0;
 }
 
 void AutoNdController::ResetRuntimeLocks() {
     emergencyPaused_ = false;
     manualAnchorActive_ = false;
+    manualAnchorDriftStreak_ = 0;
     manualPauseUntilTick_ = 0;
+    shellOverlayResumeTick_ = 0;
     pendingLearn_ = false;
     hasManualSessionStart_ = false;
     ResetFullscreenMediaLatch();
@@ -955,6 +1136,7 @@ void AutoNdController::NotifyResumeFromManualToggle(bool dimmerEnabled) {
             manualAnchorActive_ = true;
             manualAnchorRawP80_ = lastRawP80_;
             manualAnchorSetTick_ = now;
+            manualAnchorDriftStreak_ = 0;
         }
     }
 }
@@ -1365,6 +1547,25 @@ AutoNdTickResult AutoNdController::Tick(
         return result;
     }
 
+    const ULONGLONG now = GetTickCount64();
+
+    // アプリスイッチャー（Alt+Tab / タスクビュー）やスタート等の一時シェルオーバーレイ、
+    // および自前の実寸ライブ Peek 表示中・閉じた直後（700ms）は WGC 計測・自動調光・アンカー解除を一時停止する
+    if (IsTransientShellOverlayWindow(GetForegroundWindow()) || IsFluentLivePeekActive()) {
+        shellOverlayResumeTick_ = now + 700;
+        if (pendingLearn_ && pendingLearnAtTick_ < shellOverlayResumeTick_) {
+            pendingLearnAtTick_ = shellOverlayResumeTick_;
+        }
+        return result;
+    }
+    if (shellOverlayResumeTick_ != 0 && now < shellOverlayResumeTick_) {
+        if (pendingLearn_ && pendingLearnAtTick_ < shellOverlayResumeTick_) {
+            pendingLearnAtTick_ = shellOverlayResumeTick_;
+        }
+        return result;
+    }
+    shellOverlayResumeTick_ = 0;
+
     double rawP80 = 0.0;
     bool isNewFrame = false;
     if (!MeasureCurrentP80(rawP80, isNewFrame)) {
@@ -1373,7 +1574,6 @@ AutoNdTickResult AutoNdController::Tick(
 
     // WGC は減光前の生輝度 (rawP80) を返すため、現在の明るさ (%) と掛けて減光後の実効光量を算出する
     const double effectiveP80 = ComputeEffectiveAutoNdApl(rawP80, currentEffectiveGain);
-    const ULONGLONG now = GetTickCount64();
 
     // 1. 手動ホイール操作からの自動学習チェック（実効光量ベース・外れ値減衰つきロバスト EMA ＋ 時間帯カーブ学習）
     if (pendingLearn_ && now >= pendingLearnAtTick_) {
@@ -1385,6 +1585,7 @@ AutoNdTickResult AutoNdController::Tick(
         manualAnchorActive_ = true;
         manualAnchorRawP80_ = rawP80;
         manualAnchorSetTick_ = now;
+        manualAnchorDriftStreak_ = 0;
 
         const double curEffectiveTarget = static_cast<double>(GetEffectiveAutoNdTargetApl(settings_));
         const bool validDarken = (totalDelta < 0 && effectiveP80 >= 8.0 && effectiveP80 < curEffectiveTarget);
@@ -1455,13 +1656,22 @@ AutoNdTickResult AutoNdController::Tick(
         constexpr ULONGLONG kManualAnchorTimeoutMs = 15ULL * 60ULL * 1000ULL;
         if ((now - manualAnchorSetTick_) < kManualAnchorTimeoutMs) {
             if (std::fabs(rawP80 - manualAnchorRawP80_) < 12.0) {
+                manualAnchorDriftStreak_ = 0;
                 return result;
             }
             if (rawP80 > manualAnchorRawP80_ + 12.0 && desiredGain > currentEffectiveGain) {
+                manualAnchorDriftStreak_ = 0;
+                return result;
+            }
+            // 単発フレームの一時的な暗転（短時間の Alt+Tab や画面切替アニメ残像）でアンカーを即破棄せず、
+            // 2 回連続（約 800ms）で別シーンへ移行したことを確認してから解除する
+            manualAnchorDriftStreak_ += 1;
+            if (manualAnchorDriftStreak_ < 2) {
                 return result;
             }
         }
         manualAnchorActive_ = false;
+        manualAnchorDriftStreak_ = 0;
     }
 
     const int diff = std::abs(desiredGain - currentEffectiveGain);
@@ -1520,6 +1730,7 @@ bool AutoNdController::LearnCurrentScreenNow(int currentEffectiveGain, int& outT
     settings_.learnedCount += 1;
     emergencyPaused_ = false;
     manualAnchorActive_ = false;
+    manualAnchorDriftStreak_ = 0;
     manualPauseUntilTick_ = GetTickCount64() + 1500;
     pendingLearn_ = false;
     hasManualSessionStart_ = false;
@@ -1540,7 +1751,9 @@ void AutoNdController::ResetLearning() {
     pendingLearn_ = false;
     hasManualSessionStart_ = false;
     manualAnchorActive_ = false;
+    manualAnchorDriftStreak_ = 0;
     manualPauseUntilTick_ = 0;
+    shellOverlayResumeTick_ = 0;
     emergencyPaused_ = false;
 }
 
@@ -1585,6 +1798,12 @@ void AutoNdController::SuppressFullscreenBypassForCurrentWindow() {
 }
 
 bool AutoNdController::UpdateFullscreenMediaBypassState() {
+    // アプリスイッチャー（Alt+Tab / タスクビュー）やスタート等の一時シェル UI 表示中は
+    // 現在のバイパス・手動抑制状態を壊さずそのまま維持する
+    if (IsTransientShellOverlayWindow(GetForegroundWindow()) || IsFluentLivePeekActive()) {
+        return fullscreenMediaLatched_;
+    }
+
     HWND fgHwnd = nullptr;
     if (!IsForegroundWindowFullscreen(&fgHwnd) || fgHwnd == nullptr) {
         if (fullscreenMediaLatched_ || fullscreenMotionStreak_ > 0 || fullscreenBlackStreak_ > 0 ||

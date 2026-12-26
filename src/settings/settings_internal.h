@@ -34,7 +34,8 @@ inline constexpr int kTabGeneral = 0;
 inline constexpr int kTabAutoNd = 1;
 inline constexpr int kTabTimeline = 2;
 inline constexpr int kTabAppRules = 3;
-inline constexpr int kTabAbout = 4;
+inline constexpr int kTabPowerSave = 4;
+inline constexpr int kTabAbout = 5;
 
 // UClock と完全同一のカード角丸・枠線定数
 inline constexpr int kContentCardRadiusPx = 4;
@@ -65,9 +66,14 @@ inline constexpr int kIdBtnAutoNdResetLearn = 2038;
 inline constexpr int kIdBtnTimelineExport = 2045;
 inline constexpr int kIdBtnTimelineImport = 2046;
 inline constexpr int kIdBtnTimelineResetCurve = 2047;
+inline constexpr int kIdChkTimelineSolar = 2048;
+inline constexpr int kIdCmbTimelineSolarCity = 2049;
+inline constexpr int kIdEdtTimelineSolarLat = 2060;
+inline constexpr int kIdEdtTimelineSolarLon = 2061;
 
 // タブ 3: アプリ別ルール
 inline constexpr int kIdChkAppRulesEnabled = 2050;
+inline constexpr int kIdChkShowAppRuleInMenu = 2059;
 inline constexpr int kIdListAppRules = 2051;
 inline constexpr int kIdCmbAppRuleProc = 2052;
 inline constexpr int kIdEdtAppRuleTitle = 2058;
@@ -76,6 +82,13 @@ inline constexpr int kIdCmbAppRuleAction = 2054;
 inline constexpr int kIdCmbAppRuleBrightness = 2055;
 inline constexpr int kIdBtnAppRuleSave = 2056;
 inline constexpr int kIdBtnAppRuleDelete = 2057;
+
+// タブ 4: 省エネ（無操作時の自動減光）
+inline constexpr int kIdChkIdleDimEnabled = 2070;
+inline constexpr int kIdCmbIdleDimTimeout = 2071;
+inline constexpr int kIdEdtIdleDimBrightness = 2072;
+inline constexpr int kIdChkIdleDimSkipAudio = 2073;
+inline constexpr int kIdUdIdleDimBrightness = 2074;
 
 // タイマー ID
 inline constexpr UINT_PTR kAutoNdLiveTimerId = 20;
@@ -104,6 +117,65 @@ inline int ClampInt(int v, int lo, int hi) {
     if (v < lo) return lo;
     if (v > hi) return hi;
     return v;
+}
+
+inline double NowMs() {
+    static const double kFreqInvMs = []() {
+        LARGE_INTEGER freq{};
+        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+            return 1000.0 / static_cast<double>(freq.QuadPart);
+        }
+        return 0.0;
+    }();
+    LARGE_INTEGER now{};
+    if (kFreqInvMs > 0.0 && QueryPerformanceCounter(&now)) {
+        return static_cast<double>(now.QuadPart) * kFreqInvMs;
+    }
+    return static_cast<double>(GetTickCount64());
+}
+
+// 文字列が変化したときだけ SetWindowTextW を呼び、不要な再描画・チラつきを防ぐ
+inline void SetWindowTextIfChanged(HWND ctrl, const wchar_t* text) {
+    if (ctrl == nullptr || text == nullptr) {
+        return;
+    }
+    const int curLen = GetWindowTextLengthW(ctrl);
+    std::wstring cur(static_cast<size_t>((std::max)(0, curLen)) + 1, L'\0');
+    const int got = GetWindowTextW(ctrl, cur.data(), static_cast<int>(cur.size()));
+    cur.resize(static_cast<size_t>((std::max)(0, got)));
+    if (cur != text) {
+        SetWindowTextW(ctrl, text);
+    }
+}
+
+inline void EnableWindowIfChanged(HWND ctrl, bool enable) {
+    if (ctrl == nullptr) {
+        return;
+    }
+    const bool cur = (IsWindowEnabled(ctrl) != FALSE);
+    if (cur != enable) {
+        EnableWindow(ctrl, enable ? TRUE : FALSE);
+    }
+}
+
+inline void SetCheckboxIfChanged(HWND ctrl, bool checked) {
+    if (ctrl == nullptr) {
+        return;
+    }
+    const bool cur = (SendMessageW(ctrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    if (cur != checked) {
+        SendMessageW(ctrl, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
+}
+
+inline void SetComboSelIfChanged(HWND ctrl, int index) {
+    if (ctrl == nullptr) {
+        return;
+    }
+    const LRESULT cur = SendMessageW(ctrl, CB_GETCURSEL, 0, 0);
+    if (cur != static_cast<LRESULT>(index)) {
+        SendMessageW(ctrl, CB_SETCURSEL, static_cast<WPARAM>(index), 0);
+    }
 }
 
 // 符号付き時間帯補正を小数第 1 位まで整形する（整数ちょうどなら .0 を省略、0 なら ±0）
