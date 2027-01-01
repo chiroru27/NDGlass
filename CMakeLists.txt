@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(NDGlass VERSION 1.3.0 LANGUAGES CXX)
+project(NDGlass VERSION 1.3.1 LANGUAGES CXX)
 
 # C++17 を使用
 set(CMAKE_CXX_STANDARD 17)
@@ -67,3 +67,35 @@ target_link_libraries(NDGlass PRIVATE
 if(MSVC)
     target_compile_options(NDGlass PRIVATE /utf-8 /W4)
 endif()
+
+# 6 機能対応の自動テスト（外部依存ゼロ・NDGlass.exe 本体には影響なし）
+enable_testing()
+add_executable(NDGlassTests
+    tests/unit_tests.cpp
+    src/dimmer.cpp
+    src/auto_nd.cpp
+    src/solar_calc.cpp
+    src/config.cpp
+)
+target_include_directories(NDGlassTests PRIVATE src)
+target_compile_definitions(NDGlassTests PRIVATE
+    UNICODE
+    _UNICODE
+)
+target_link_libraries(NDGlassTests PRIVATE
+    Magnification
+    Shell32
+    User32
+    Gdi32
+    Dwmapi
+    Advapi32
+    Ole32
+    Uuid
+    d3d11
+    dxgi
+    runtimeobject
+)
+if(MSVC)
+    target_compile_options(NDGlassTests PRIVATE /utf-8 /W4)
+endif()
+add_test(NAME NDGlassUnitTests COMMAND NDGlassTests)

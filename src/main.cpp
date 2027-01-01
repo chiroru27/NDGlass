@@ -45,6 +45,7 @@ constexpr UINT kAppRuleIntervalMs = 500;
 constexpr UINT_PTR kIdleDimTimerId = 7;
 constexpr UINT kIdleDimWaitIntervalMs = 1000;
 constexpr UINT kIdleDimWakeIntervalMs = 200;
+constexpr DWORD kIdleDimAudioCheckIntervalMs = 1000;
 
 // 既存インスタンス制御・タッチパッド通知用のプライベートメッセージ
 constexpr UINT WM_APP_TRAY_TOUCHPAD_WHEEL = WM_APP + 3;
@@ -79,6 +80,9 @@ struct AppState {
     bool appRuleTimerActive = false;
     bool idleDimTimerActive = false;
     UINT idleDimTimerIntervalMs = 0;
+    ndglass::IdleDimAudioHoldState idleDimAudioHold;
+    ULONGLONG lastIdleAudioCheckTick = 0;
+    bool lastIdleAudioPlaying = false;
     std::wstring activeAppRuleName;
     HWND activeAppRuleHwnd = nullptr;
     HWND suppressedAppRuleHwnd = nullptr;
@@ -239,6 +243,9 @@ void SyncIdleDimTimer(HWND hwnd) {
             g_app->idleDimTimerActive = false;
             g_app->idleDimTimerIntervalMs = 0;
         }
+        g_app->idleDimAudioHold.Reset();
+        g_app->lastIdleAudioCheckTick = 0;
+        g_app->lastIdleAudioPlaying = false;
         if (g_app->dimmer.IsIdleDimmed()) {
             g_app->dimmer.ClearIdleDim(220.0);
             SyncAnimationTimer(hwnd);
@@ -273,7 +280,16 @@ void EvaluateIdleDimTick(HWND hwnd) {
         g_app->dimmer.IsAppRuleOverridden() ||
         ndglass::IsForegroundWindowFullscreen();
 
-    if (idleMs < thresholdMs || blocked) {
+    // 音声スキップ有効時は、設定時間ちょうどで反応できるよう 15 秒前から連続無音ホールドを計測する
+    const DWORD precheckWindowMs = g_app->config.idleDim.skipWhenAudioPlaying
+        ? (std::min)(thresholdMs, ndglass::kIdleDimAudioSilenceHoldMs)
+        : 0UL;
+    const DWORD precheckStartMs = (thresholdMs > precheckWindowMs) ? (thresholdMs - precheckWindowMs) : 0UL;
+
+    if (blocked || idleMs < precheckStartMs) {
+        g_app->idleDimAudioHold.Reset();
+        g_app->lastIdleAudioCheckTick = 0;
+        g_app->lastIdleAudioPlaying = false;
         if (g_app->dimmer.IsIdleDimmed()) {
             g_app->dimmer.ClearIdleDim(220.0);
             SyncIdleDimTimer(hwnd);
@@ -283,8 +299,40 @@ void EvaluateIdleDimTick(HWND hwnd) {
         return;
     }
 
-    // 音声再生中は暗くしない（アイドル到達時のみ WASAPI 参照するため通常時 CPU 0%）
-    if (g_app->config.idleDim.skipWhenAudioPlaying && ndglass::IsSystemPlayingAudio()) {
+    // 音声再生中は暗くしない（CM 切れ目や会話の合間の瞬間無音で誤発動しないよう 15 秒連続無音を要求）
+    // ・明暗アニメーション中は WASAPI 問い合わせと省エネ発動を見送って描画の滑らかさを最優先する
+    //   （マウス・キーボード操作からの復帰検知は上のブロックで完了済みのため即応性は落ちない）
+    if (g_app->dimmer.IsAnimating()) {
+        return;
+    }
+
+    // ・省エネ中の 200ms 復帰監視でも音声チェック自体は 1,000ms 間隔へ間引く
+    const ULONGLONG nowTick = GetTickCount64();
+    bool audioPlaying = false;
+    if (g_app->config.idleDim.skipWhenAudioPlaying) {
+        const bool needAudioPoll =
+            (g_app->lastIdleAudioCheckTick == 0 ||
+             (nowTick - g_app->lastIdleAudioCheckTick) >= kIdleDimAudioCheckIntervalMs);
+        if (needAudioPoll) {
+            g_app->lastIdleAudioPlaying = ndglass::IsSystemPlayingAudio();
+            g_app->lastIdleAudioCheckTick = nowTick;
+        }
+        audioPlaying = g_app->lastIdleAudioPlaying;
+    } else {
+        g_app->lastIdleAudioCheckTick = 0;
+        g_app->lastIdleAudioPlaying = false;
+    }
+
+    const bool audioGateReady = ndglass::EvaluateIdleDimAudioGate(
+        g_app->config.idleDim.skipWhenAudioPlaying,
+        g_app->dimmer.IsIdleDimmed(),
+        audioPlaying,
+        nowTick,
+        ndglass::kIdleDimAudioSilenceHoldMs,
+        g_app->idleDimAudioHold
+    );
+
+    if (idleMs < thresholdMs || !audioGateReady) {
         if (g_app->dimmer.IsIdleDimmed()) {
             g_app->dimmer.ClearIdleDim(220.0);
             SyncIdleDimTimer(hwnd);
@@ -320,37 +368,14 @@ void EvaluateAppRulesForWindow(HWND hwnd, HWND targetHwnd) {
     ndglass::ForegroundAppInfo info;
     const bool hasFg = ndglass::QueryAppInfoForWindow(targetHwnd, info);
 
-    const ndglass::AppRule* matchedRule = nullptr;
-    if (hasFg && g_app->config.appRulesEnabled) {
-        // 1. AppUserModelID 指定の具体的なルール（PWA / Store アプリ）を最優先で厳密一致判定
-        if (!info.appIdLower.empty()) {
-            for (const auto& rule : g_app->config.appRules) {
-                if (!rule.enabled || rule.appId.empty() || rule.appId != info.appIdLower) {
-                    continue;
-                }
-                const bool trigOk = (rule.trigger == ndglass::AppRuleTrigger::ForegroundAlways) ||
-                    info.isMaximizedOrFullscreen;
-                if (trigOk) {
-                    matchedRule = &rule;
-                    break;
-                }
-            }
-        }
-        // 2. 独立 PWA / Store アプリでなければ、プロセス名一致の通常ルールを評価する
-        if (matchedRule == nullptr && info.appIdLower.empty()) {
-            for (const auto& rule : g_app->config.appRules) {
-                if (!rule.enabled || !rule.appId.empty() || rule.processName != info.processNameLower) {
-                    continue;
-                }
-                const bool trigOk = (rule.trigger == ndglass::AppRuleTrigger::ForegroundAlways) ||
-                    info.isMaximizedOrFullscreen;
-                if (trigOk) {
-                    matchedRule = &rule;
-                    break;
-                }
-            }
-        }
-    }
+    const ndglass::AppRule* matchedRule = hasFg
+        ? ndglass::FindMatchingAppRule(
+              g_app->config.appRules,
+              g_app->config.appRulesEnabled,
+              info.processNameLower,
+              info.appIdLower,
+              info.isMaximizedOrFullscreen)
+        : nullptr;
 
     // 手動操作で一時抑制されたウィンドウから離れた、または条件を外れたら抑制を解除
     if (g_app->suppressedAppRuleHwnd != nullptr) {
@@ -757,6 +782,7 @@ void CleanupApp(HWND hwnd) {
     g_app->settingsWindow.CloseIfOpen();
     PersistConfigNow(hwnd);
     g_app->autoNd.Shutdown();
+    ndglass::ShutdownSystemAudioCache();
     g_app->touchpad.Stop();
     g_app->hook.Uninstall();
     g_app->tray.Destroy();

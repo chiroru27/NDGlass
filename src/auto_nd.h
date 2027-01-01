@@ -80,6 +80,9 @@ double GetCurrentAutoNdTimeOffset(const AutoNdSettings& settings);
 // 現在時刻の実効目標上限（全体基準 + 時間帯補正、10..95 クランプ済み）を返す
 int GetEffectiveAutoNdTargetApl(const AutoNdSettings& settings);
 
+// 指定時刻（0..1439 分）がオート ND のスケジュール時間帯内かを判定する（スケジュール OFF 時は常に true）
+bool IsMinuteWithinAutoNdSchedule(const AutoNdSettings& settings, int minuteOfDay);
+
 struct AutoNdTickResult {
     bool requestGainChange = false;
     int nextGainPercent = 100;
@@ -100,6 +103,35 @@ bool IsForegroundAppPlayingAudio(HWND fgHwnd);
 
 // システム全体で何らかの音声が再生中か WASAPI で軽量判定する（アイドルディミング例外用）
 bool IsSystemPlayingAudio();
+
+// IsSystemPlayingAudio() が内部キャッシュする COM オーディオ列挙子を安全に解放する（COM 終了前に呼ぶ）
+void ShutdownSystemAudioCache();
+
+// 省エネ減光で「音声再生中は暗くしない」が有効なときに要求する連続無音ホールド時間 (ms)
+constexpr DWORD kIdleDimAudioSilenceHoldMs = 15000UL;
+
+// 省エネ減光の連続無音ホールド状態
+struct IdleDimAudioHoldState {
+    bool silenceTracking = false;
+    ULONGLONG silenceStartTick = 0;
+
+    void Reset() {
+        silenceTracking = false;
+        silenceStartTick = 0;
+    }
+};
+
+// 省エネ減光における音声再生中スキップ＋連続無音ホールドを評価する
+// ・戻り値 true: 省エネ減光を発動または維持してよい
+// ・戻り値 false: 音声再生中または連続無音ホールド未達のため待機（発動中なら解除）
+bool EvaluateIdleDimAudioGate(
+    bool skipWhenAudioPlaying,
+    bool isAlreadyIdleDimmed,
+    bool audioPlayingNow,
+    ULONGLONG nowTick,
+    DWORD silenceHoldMs,
+    IdleDimAudioHoldState& state
+);
 
 // 最前面ウィンドウのアプリ情報（アプリ別ルール判定用・HWND キャッシュ付き）
 struct ForegroundAppInfo {

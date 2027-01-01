@@ -81,11 +81,26 @@ std::wstring SanitizeAppRuleDisplayName(const std::wstring& raw);
 // AppUserModelID を小文字正規化する（区切り文字・制御文字を除去）
 std::wstring NormalizeAppRuleAppId(const std::wstring& raw);
 
+// 対象ウィンドウ情報に一致するアプリ別ルールを検索する（AppUserModelID 優先・未一致時は nullptr）
+const AppRule* FindMatchingAppRule(
+    const std::vector<AppRule>& rules,
+    bool appRulesEnabled,
+    const std::wstring& processNameLower,
+    const std::wstring& appIdLower,
+    bool isMaximizedOrFullscreen
+);
+
 // 自身の実行ファイル (.exe) のフルパスを取得する
 std::wstring GetExecutablePath();
 
 // 設定ファイル (NDGlass.ini) の保存先パスを取得する
 std::wstring GetConfigFilePath();
+
+// 指定パスの INI から設定を読み込む（未作成や異常値は安全な範囲へ補正）
+AppConfig LoadConfigFromPath(const std::wstring& path);
+
+// 指定パスの INI へ設定を保存する（安全な範囲へ補正して即時書き込み）
+bool SaveConfigToPath(const std::wstring& path, const AppConfig& config);
 
 // INI から設定を読み込む（未作成や異常値は安全な範囲へ補正）
 AppConfig LoadConfig();

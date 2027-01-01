@@ -398,20 +398,12 @@ bool IsForegroundAppPlayingAudio(HWND fgHwnd) {
     return CheckAudioSessionsForExe(enumerator.Get(), fgExe);
 }
 
-bool IsSystemPlayingAudio() {
-    ComPtr<IMMDeviceEnumerator> enumerator;
-    if (FAILED(CoCreateInstance(
-            __uuidof(MMDeviceEnumerator),
-            nullptr,
-            CLSCTX_ALL,
-            IID_PPV_ARGS(&enumerator))) ||
-        !enumerator) {
-        return false;
-    }
+namespace {
 
-    ComPtr<IMMDevice> device;
-    if ((FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device)) || !device) &&
-        (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) || !device)) {
+ComPtr<IMMDeviceEnumerator> g_systemAudioEnumerator;
+
+bool CheckDeviceHasPlayingAudio(IMMDevice* device) {
+    if (device == nullptr) {
         return false;
     }
 
@@ -442,11 +434,119 @@ bool IsSystemPlayingAudio() {
         }
         ComPtr<IAudioMeterInformation> meter;
         float peak = 0.0f;
-        if (SUCCEEDED(ctrl.As(&meter)) && meter && SUCCEEDED(meter->GetPeakValue(&peak)) && peak > 0.0005f) {
+        // 静かなシーンや小音量再生でも途切れにくいしきい値 (0.0001f) で発音を検知
+        if (SUCCEEDED(ctrl.As(&meter)) && meter && SUCCEEDED(meter->GetPeakValue(&peak)) && peak > 0.0001f) {
             return true;
         }
     }
     return false;
+}
+
+} // namespace
+
+void ShutdownSystemAudioCache() {
+    g_systemAudioEnumerator.Reset();
+}
+
+bool IsSystemPlayingAudio() {
+    if (!g_systemAudioEnumerator) {
+        if (FAILED(CoCreateInstance(
+                __uuidof(MMDeviceEnumerator),
+                nullptr,
+                CLSCTX_ALL,
+                IID_PPV_ARGS(&g_systemAudioEnumerator))) ||
+            !g_systemAudioEnumerator) {
+            return false;
+        }
+    }
+
+    IMMDeviceEnumerator* enumerator = g_systemAudioEnumerator.Get();
+
+    // 1. まず既定の再生デバイスを高速確認
+    ComPtr<IMMDevice> defaultDev;
+    if ((SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &defaultDev)) && defaultDev) ||
+        (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &defaultDev)) && defaultDev)) {
+        if (CheckDeviceHasPlayingAudio(defaultDev.Get())) {
+            return true;
+        }
+    }
+
+    // 2. 複数出力デバイス環境（別モニター HDMI / USB DAC 等）でアプリ独自出力している場合も確認
+    ComPtr<IMMDeviceCollection> collection;
+    if (FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection)) || !collection) {
+        // オーディオサービス再起動等で無効化されていた場合はキャッシュを破棄して次回自動復旧
+        g_systemAudioEnumerator.Reset();
+        return false;
+    }
+
+    UINT devCount = 0;
+    if (FAILED(collection->GetCount(&devCount)) || devCount == 0) {
+        return false;
+    }
+
+    LPWSTR defaultId = nullptr;
+    if (defaultDev) {
+        defaultDev->GetId(&defaultId);
+    }
+
+    bool playing = false;
+    for (UINT i = 0; i < devCount; ++i) {
+        ComPtr<IMMDevice> dev;
+        if (FAILED(collection->Item(i, &dev)) || !dev) {
+            continue;
+        }
+        if (defaultId != nullptr) {
+            LPWSTR devId = nullptr;
+            if (SUCCEEDED(dev->GetId(&devId)) && devId != nullptr) {
+                const bool sameAsDefault = (_wcsicmp(defaultId, devId) == 0);
+                CoTaskMemFree(devId);
+                if (sameAsDefault) {
+                    continue;
+                }
+            }
+        }
+        if (CheckDeviceHasPlayingAudio(dev.Get())) {
+            playing = true;
+            break;
+        }
+    }
+
+    if (defaultId != nullptr) {
+        CoTaskMemFree(defaultId);
+    }
+    return playing;
+}
+
+bool EvaluateIdleDimAudioGate(
+    bool skipWhenAudioPlaying,
+    bool isAlreadyIdleDimmed,
+    bool audioPlayingNow,
+    ULONGLONG nowTick,
+    DWORD silenceHoldMs,
+    IdleDimAudioHoldState& state
+) {
+    if (!skipWhenAudioPlaying) {
+        state.Reset();
+        return true;
+    }
+    if (audioPlayingNow) {
+        // 音声を検知した時点で連続無音ホールドをリセットする
+        state.Reset();
+        return false;
+    }
+    if (isAlreadyIdleDimmed) {
+        // すでに省エネ減光中かつ無音継続中ならそのまま維持する
+        return true;
+    }
+    if (!state.silenceTracking) {
+        state.silenceTracking = true;
+        state.silenceStartTick = nowTick;
+    }
+    if (nowTick < state.silenceStartTick) {
+        state.silenceStartTick = nowTick;
+        return false;
+    }
+    return (nowTick - state.silenceStartTick) >= static_cast<ULONGLONG>(silenceHoldMs);
 }
 
 namespace {
@@ -1044,6 +1144,21 @@ void AutoNdController::ApplySettings(const AutoNdSettings& settings) {
     }
 }
 
+bool IsMinuteWithinAutoNdSchedule(const AutoNdSettings& settings, int minuteOfDay) {
+    if (!settings.scheduleEnabled) {
+        return true;
+    }
+    const int wrapped = ((minuteOfDay % 1440) + 1440) % 1440;
+    if (settings.startMinutes == settings.endMinutes) {
+        return true;
+    }
+    if (settings.startMinutes < settings.endMinutes) {
+        return (wrapped >= settings.startMinutes && wrapped < settings.endMinutes);
+    }
+    // 日またぎ（例: 19:00 〜 07:00）
+    return (wrapped >= settings.startMinutes || wrapped < settings.endMinutes);
+}
+
 bool AutoNdController::IsWithinScheduleNow() const {
     if (!settings_.scheduleEnabled) {
         return true;
@@ -1051,14 +1166,7 @@ bool AutoNdController::IsWithinScheduleNow() const {
     SYSTEMTIME st{};
     GetLocalTime(&st);
     const int nowMin = static_cast<int>(st.wHour) * 60 + static_cast<int>(st.wMinute);
-    if (settings_.startMinutes == settings_.endMinutes) {
-        return true;
-    }
-    if (settings_.startMinutes < settings_.endMinutes) {
-        return (nowMin >= settings_.startMinutes && nowMin < settings_.endMinutes);
-    }
-    // 日またぎ（例: 19:00 〜 07:00）
-    return (nowMin >= settings_.startMinutes || nowMin < settings_.endMinutes);
+    return IsMinuteWithinAutoNdSchedule(settings_, nowMin);
 }
 
 void AutoNdController::NotifyManualAdjustment(int prevEffectiveGain, int newEffectiveGain) {

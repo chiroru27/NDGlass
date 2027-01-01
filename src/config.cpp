@@ -552,24 +552,55 @@ bool CanWriteFileAt(const std::wstring& filePath) {
 std::wstring NormalizeAppRuleProcessName(const std::wstring& raw) {
     size_t start = 0;
     size_t end = raw.size();
-    while (start < end && (raw[start] == L' ' || raw[start] == L'\t' || raw[start] == L'"')) {
+    const auto isTrimSpace = [](wchar_t ch) {
+        return ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n';
+    };
+    while (start < end && isTrimSpace(raw[start])) {
         ++start;
     }
-    while (end > start && (raw[end - 1] == L' ' || raw[end - 1] == L'\t' || raw[end - 1] == L'"')) {
+    while (end > start && isTrimSpace(raw[end - 1])) {
         --end;
     }
     if (start >= end) {
         return {};
     }
+
     std::wstring s = raw.substr(start, end - start);
+
+    // 1. ショートカットのリンク先等（"C:\...\chrome.exe" --profile...）から実行ファイル部分のみを抽出
+    if (!s.empty() && s.front() == L'"') {
+        const size_t closeQuote = s.find(L'"', 1);
+        if (closeQuote != std::wstring::npos) {
+            s = s.substr(1, closeQuote - 1);
+        } else {
+            s.erase(0, 1);
+        }
+    } else {
+        // 引用符なしの引数付きパス（C:\...\chrome.exe --flag 等）は ".exe" の直後が区切りならそこで切る
+        const std::wstring lower = ToLowerAsciiForKey(s);
+        size_t pos = 0;
+        while ((pos = lower.find(L".exe", pos)) != std::wstring::npos) {
+            const size_t afterExe = pos + 4;
+            if (afterExe == lower.size() ||
+                lower[afterExe] == L' ' ||
+                lower[afterExe] == L'\t' ||
+                lower[afterExe] == L'"') {
+                s.resize(afterExe);
+                break;
+            }
+            pos = afterExe;
+        }
+    }
+
     const size_t slashPos = s.find_last_of(L"\\/");
     if (slashPos != std::wstring::npos) {
         s = s.substr(slashPos + 1);
     }
+
     std::wstring out;
     out.reserve(s.size());
     for (wchar_t ch : s) {
-        if (ch < 0x20 || ch == L'|' || ch == L'\r' || ch == L'\n') {
+        if (ch < 0x20 || ch == L'|' || ch == L'"' || ch == 0x200B || ch == 0xFEFF) {
             continue;
         }
         if (ch >= L'A' && ch <= L'Z') {
@@ -580,7 +611,17 @@ std::wstring NormalizeAppRuleProcessName(const std::wstring& raw) {
             break;
         }
     }
-    return out;
+
+    // 制御文字・引用符除去後に残った前後空白も確実にトリム
+    size_t outStart = 0;
+    size_t outEnd = out.size();
+    while (outStart < outEnd && (out[outStart] == L' ' || out[outStart] == L'\t')) {
+        ++outStart;
+    }
+    while (outEnd > outStart && (out[outEnd - 1] == L' ' || out[outEnd - 1] == L'\t')) {
+        --outEnd;
+    }
+    return out.substr(outStart, outEnd - outStart);
 }
 
 std::wstring SanitizeAppRuleDisplayName(const std::wstring& raw) {
@@ -652,9 +693,8 @@ std::wstring GetConfigFilePath() {
     return cachedPath;
 }
 
-AppConfig LoadConfig() {
+AppConfig LoadConfigFromPath(const std::wstring& path) {
     AppConfig config;
-    const std::wstring path = GetConfigFilePath();
 
     const int minGain = static_cast<int>(
         GetPrivateProfileIntW(kIniSection, kIniKeyMinGain, kDefaultMinGainPercent, path.c_str())
@@ -799,6 +839,12 @@ AppConfig LoadConfig() {
     config.idleDim.skipWhenAudioPlaying = (idleDimSkipAudio != 0);
 
     config = SanitizeConfig(config);
+    return config;
+}
+
+AppConfig LoadConfig() {
+    const std::wstring path = GetConfigFilePath();
+    AppConfig config = LoadConfigFromPath(path);
     if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
         g_lastPersistedConfig = config;
         g_hasPersistedConfig = true;
@@ -809,16 +855,8 @@ AppConfig LoadConfig() {
     return config;
 }
 
-bool SaveConfig(const AppConfig& config, bool forceWrite) {
-    const std::wstring path = GetConfigFilePath();
+bool SaveConfigToPath(const std::wstring& path, const AppConfig& config) {
     const AppConfig safe = SanitizeConfig(config);
-
-    // 既存 INI と内容が完全一致する場合は不要なディスク書き込みをスキップする
-    if (!forceWrite && g_hasPersistedConfig &&
-        EqualsConfig(safe, g_lastPersistedConfig) &&
-        GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        return true;
-    }
 
     bool ok = true;
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyMinGain, std::to_wstring(safe.minGainPercent).c_str(), path.c_str()) != FALSE);
@@ -866,11 +904,64 @@ bool SaveConfig(const AppConfig& config, bool forceWrite) {
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyIdleDimTimeoutMin, std::to_wstring(safe.idleDim.timeoutMinutes).c_str(), path.c_str()) != FALSE);
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyIdleDimTargetPercent, std::to_wstring(safe.idleDim.targetPercent).c_str(), path.c_str()) != FALSE);
     ok &= (WritePrivateProfileStringW(kIniSection, kIniKeyIdleDimSkipAudio, safe.idleDim.skipWhenAudioPlaying ? L"1" : L"0", path.c_str()) != FALSE);
+    return ok;
+}
+
+bool SaveConfig(const AppConfig& config, bool forceWrite) {
+    const std::wstring path = GetConfigFilePath();
+    const AppConfig safe = SanitizeConfig(config);
+
+    // 既存 INI と内容が完全一致する場合は不要なディスク書き込みをスキップする
+    if (!forceWrite && g_hasPersistedConfig &&
+        EqualsConfig(safe, g_lastPersistedConfig) &&
+        GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return true;
+    }
+
+    const bool ok = SaveConfigToPath(path, safe);
     if (ok) {
         g_lastPersistedConfig = safe;
         g_hasPersistedConfig = true;
     }
     return ok;
+}
+
+const AppRule* FindMatchingAppRule(
+    const std::vector<AppRule>& rules,
+    bool appRulesEnabled,
+    const std::wstring& processNameLower,
+    const std::wstring& appIdLower,
+    bool isMaximizedOrFullscreen
+) {
+    if (!appRulesEnabled) {
+        return nullptr;
+    }
+    // 1. AppUserModelID 指定の具体的なルール（PWA / Store アプリ）を最優先で厳密一致判定
+    if (!appIdLower.empty()) {
+        for (const auto& rule : rules) {
+            if (!rule.enabled || rule.appId.empty() || rule.appId != appIdLower) {
+                continue;
+            }
+            const bool trigOk = (rule.trigger == AppRuleTrigger::ForegroundAlways) ||
+                isMaximizedOrFullscreen;
+            if (trigOk) {
+                return &rule;
+            }
+        }
+        return nullptr;
+    }
+    // 2. 独立 PWA / Store アプリでなければ、プロセス名一致の通常ルールを評価する
+    for (const auto& rule : rules) {
+        if (!rule.enabled || !rule.appId.empty() || rule.processName != processNameLower) {
+            continue;
+        }
+        const bool trigOk = (rule.trigger == AppRuleTrigger::ForegroundAlways) ||
+            isMaximizedOrFullscreen;
+        if (trigOk) {
+            return &rule;
+        }
+    }
+    return nullptr;
 }
 
 bool IsAutoStartEnabled() {
