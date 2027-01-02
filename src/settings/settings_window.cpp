@@ -296,7 +296,7 @@ void SettingsWindow::OpenOrActivate(
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     const DWORD exStyle = WS_EX_DLGMODALFRAME | WS_EX_COMPOSITED;
 
-    RECT rc = { 0, 0, Scale(662), Scale(562) };
+    RECT rc = { 0, 0, Scale(734), Scale(576) };
     AdjustWindowRectExForDpi(&rc, style, FALSE, exStyle, dpi_);
     const int winW = rc.right - rc.left;
     const int winH = rc.bottom - rc.top;
@@ -428,9 +428,9 @@ int SettingsWindow::GetSidebarItemTopY(int tabIndex) const {
     const int itemH = Scale(36);
     if (tabIndex == kTabAbout) {
         const int navH = contentPaneRect_.bottom - contentPaneRect_.top;
-        return navH - itemH - Scale(2);
+        return navH - itemH;
     }
-    return Scale(2) + tabIndex * (itemH + Scale(4));
+    return tabIndex * itemH;
 }
 
 int SettingsWindow::HitTestSidebar(HWND /*sidebarHwnd*/, int y) const {
@@ -1469,8 +1469,8 @@ void SettingsWindow::CreateControls(HWND hwnd) {
     const int navGap = Scale(10);
     const int paneX = margin + navW + navGap;
     const int paneY = Scale(12);
-    const int paneW = Scale(472);
-    const int paneH = Scale(484);
+    const int paneW = Scale(544);
+    const int paneH = Scale(488);
     contentPaneRect_ = RECT{ paneX, paneY, paneX + paneW, paneY + paneH };
 
     // 左サイドバー
@@ -1663,7 +1663,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
 
         lblAboutDesc_ = addAbout(CreateWindowExW(
             0, L"STATIC",
-            L"DisplayHDR 環境でも色味を変えず画面全体の光量だけを調整できる、軽量・完全ポータブルな可変 ND フィルターツールです。",
+            L"HDR 環境でも色味を変えず画面全体の光量だけを調整できる、軽量・ポータブルな可変 ND フィルターツールです。",
             WS_CHILD | SS_LEFT | SS_NOPREFIX,
             hdrX, y + Scale(74), hdrW, Scale(34),
             hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdAboutDescLabel)), hInstance_, nullptr
@@ -1695,7 +1695,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
         btnCheckUpdate_ = addAbout(CreateWindowExW(
             0, L"BUTTON", L"最新版を確認",
             WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
-            ix, iy, Scale(120), uBtnH,
+            ix, iy, Scale(124), uBtnH,
             hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnCheckUpdate)), hInstance_, nullptr
         ));
         setFont(btnCheckUpdate_, uiFont_);
@@ -1703,7 +1703,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
         btnDownloadUpdate_ = addAbout(CreateWindowExW(
             0, L"BUTTON", L"最新版を DL...",
             WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON | WS_DISABLED,
-            ix + Scale(128), iy, Scale(124), uBtnH,
+            ix + Scale(134), iy, Scale(128), uBtnH,
             hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnDownloadUpdate)), hInstance_, nullptr
         ));
         setFont(btnDownloadUpdate_, uiFont_);
@@ -1711,7 +1711,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
         btnOpenReleases_ = addAbout(CreateWindowExW(
             0, L"BUTTON", L"リリースページを開く",
             WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
-            ix + Scale(260), iy, Scale(152), uBtnH,
+            ix + Scale(272), iy, Scale(148), uBtnH,
             hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnOpenReleases)), hInstance_, nullptr
         ));
         setFont(btnOpenReleases_, uiFont_);
@@ -1774,7 +1774,7 @@ void SettingsWindow::CreateControls(HWND hwnd) {
     btnClose_ = CreateWindowExW(
         0, L"BUTTON", L"閉じる",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-        paneX + paneW - Scale(96), footerY, Scale(96), btnH,
+        paneX + paneW - Scale(88), footerY, Scale(88), btnH,
         hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnClose)), hInstance_, nullptr
     );
     setFont(btnClose_, uiFont_);

@@ -194,8 +194,9 @@ inline std::wstring FormatSignedTenthWide(double v) {
     return std::wstring(buf);
 }
 
+// UClock と完全同一の 115% DPI スケール
 inline int ScaleByDpi(int logicalPx, UINT dpi) {
-    return MulDiv(logicalPx, static_cast<int>(dpi), 96);
+    return MulDiv(logicalPx, static_cast<int>(dpi) * 115, 96 * 100);
 }
 
 // UClock とまったく同じシステムフォント生成 (SPI_GETNONCLIENTMETRICS)

@@ -386,8 +386,8 @@ void SettingsWindow::PaintAppRuleList(HWND listHwnd, HDC hdc) {
         const float xEdit = wf - scrollW - colEditW - static_cast<float>(Scale(3));
 
         const float colChkW = static_cast<float>(Scale(28));
-        const float colProcW = static_cast<float>(Scale(148));
-        const float colTrigW = static_cast<float>(Scale(100));
+        const float colProcW = static_cast<float>(Scale(196));
+        const float colTrigW = static_cast<float>(Scale(112));
         const float xProc = colChkW;
         const float xTrig = xProc + colProcW;
         const float xAct = xTrig + colTrigW;
